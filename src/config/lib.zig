@@ -14,6 +14,7 @@ const RawConfig = struct {
     jwt: ?JwtConfig = null,
     token: ?TokenConfig = null,
     metrics: ?MetricsConfig = null,
+    users: ?UsersConfig = null,
     logging: LoggingConfig = .{},
 };
 
@@ -27,6 +28,7 @@ pub const Config = struct {
     jwt: JwtConfig = .{},
     token: TokenConfig = .{},
     metrics: MetricsConfig = .{},
+    users: UsersConfig = .{},
     logging: LoggingConfig = .{},
     arena: ?std.heap.ArenaAllocator = null,
 
@@ -260,6 +262,15 @@ pub const MetricsConfig = struct {
     allowed_cidrs: []const []const u8 = &.{},
 };
 
+pub const UsersConfig = struct {
+    enabled: bool = false,
+    password_memory_kib: u32 = 19456,
+    password_iterations: u32 = 2,
+    password_parallelism: u32 = 1,
+    min_password_length: u8 = 12,
+    max_password_length: u16 = 128,
+};
+
 fn checkFile(path: []const u8) !u32 {
     var path_buf: [4096:0]u8 = undefined;
     if (path.len >= path_buf.len) return error.PathTooLong;
@@ -341,6 +352,7 @@ pub fn load(allocator: Allocator, path: []const u8) !Config {
     var jwt_cfg: JwtConfig = undefined;
     var token_cfg: TokenConfig = undefined;
     var metrics_cfg: MetricsConfig = undefined;
+    var users_cfg: UsersConfig = undefined;
     if (schema_ver == 1) {
         std.log.warn("config uses schema v1; consider migrating to v2 for auth support", .{});
         auth_cfg = raw.auth orelse AuthConfig{
@@ -357,11 +369,15 @@ pub fn load(allocator: Allocator, path: []const u8) !Config {
         metrics_cfg = raw.metrics orelse MetricsConfig{
             .enabled = false,
         };
+        users_cfg = raw.users orelse UsersConfig{
+            .enabled = false,
+        };
     } else {
         auth_cfg = raw.auth orelse AuthConfig{};
         jwt_cfg = raw.jwt orelse JwtConfig{};
         token_cfg = raw.token orelse TokenConfig{};
         metrics_cfg = raw.metrics orelse MetricsConfig{};
+        users_cfg = raw.users orelse UsersConfig{};
     }
 
     var cfg = Config{
@@ -374,6 +390,7 @@ pub fn load(allocator: Allocator, path: []const u8) !Config {
         .jwt = jwt_cfg,
         .token = token_cfg,
         .metrics = metrics_cfg,
+        .users = users_cfg,
         .logging = raw.logging,
         .arena = arena,
     };

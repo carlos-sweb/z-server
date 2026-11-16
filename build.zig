@@ -176,6 +176,13 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     z_server_metrics_mod.addImport("httpz", httpz_mod);
+
+    const z_server_users_mod = b.addModule("z_server_users", .{
+        .root_source_file = b.path("src/users/lib.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    z_server_users_mod.addImport("z_server_db", z_server_db_mod);
     z_server_metrics_mod.addImport("z_server_db", z_server_db_mod);
     z_server_metrics_mod.addImport("z_server_cache", z_server_cache_mod);
     z_server_metrics_mod.addImport("z_server_auth", z_server_auth_mod);
@@ -201,6 +208,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "z_server_token", .module = z_server_token_mod },
             .{ .name = "z_server_ratelimit", .module = z_server_ratelimit_mod },
             .{ .name = "z_server_metrics", .module = z_server_metrics_mod },
+            .{ .name = "z_server_users", .module = z_server_users_mod },
             .{ .name = "zargs", .module = zargs_mod },
         },
     });
@@ -421,6 +429,21 @@ pub fn build(b: *std.Build) void {
     });
     const run_metrics_tests = b.addRunArtifact(metrics_tests);
 
+    const users_test_mod = b.createModule(.{
+        .root_source_file = b.path("tests/users_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "z_server_users", .module = z_server_users_mod },
+            .{ .name = "z_server_db", .module = z_server_db_mod },
+        },
+    });
+    const users_tests = b.addTest(.{
+        .name = "users_test",
+        .root_module = users_test_mod,
+    });
+    const run_users_tests = b.addRunArtifact(users_tests);
+
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_unit_tests.step);
     test_step.dependOn(&run_http_tests.step);
@@ -434,4 +457,5 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_token_tests.step);
     test_step.dependOn(&run_ratelimit_tests.step);
     test_step.dependOn(&run_metrics_tests.step);
+    test_step.dependOn(&run_users_tests.step);
 }

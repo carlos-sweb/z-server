@@ -29,6 +29,7 @@ pub const z_server_jwt = @import("z_server_jwt");
 pub const z_server_token = @import("z_server_token");
 pub const zargs = @import("zargs");
 pub const z_server_metrics = @import("z_server_metrics");
+pub const z_server_users = @import("z_server_users");
 pub const tls_pem = z_server_tls.pem;
 pub const tls_context = z_server_tls.context;
 pub const tls_server = z_server_tls.server;
@@ -44,6 +45,7 @@ pub const App = struct {
     auth: ?*z_server_auth.Authenticator = null,
     jwt_auth: ?*z_server_jwt.Authenticator = null,
     token_endpoint: ?*z_server_token.TokenEndpoint = null,
+    users: ?*z_server_users.Users = null,
     metrics_registry: ?*z_server_metrics.Registry = null,
     metrics_allowed_cidrs: []const []const u8 = &.{},
     allocator: std.mem.Allocator,
@@ -906,7 +908,24 @@ fn runServer(allocator: std.mem.Allocator, args: []const [:0]const u8) anyerror!
         app.metrics_allowed_cidrs = cfg.metrics.allowed_cidrs;
     }
 
-    var routes_buf: [16]z_server.ServerT(*App).Route = undefined;
+    var users_instance: ?z_server_users.Users = null;
+    if (cfg.users.enabled) {
+        users_instance = try z_server_users.Users.init(allocator, g_io, &app.db, .{
+            .password_config = .{
+                .memory_kib = cfg.users.password_memory_kib,
+                .iterations = cfg.users.password_iterations,
+                .parallelism = cfg.users.password_parallelism,
+                .min_length = cfg.users.min_password_length,
+                .max_length = cfg.users.max_password_length,
+            },
+        });
+    }
+    defer {
+        if (users_instance) |*u| u.deinit();
+    }
+    app.users = if (users_instance) |*u| u else null;
+
+    var routes_buf: [24]z_server.ServerT(*App).Route = undefined;
     var routes_len: usize = 0;
     routes_buf[routes_len] = .{ .method = .GET, .path = "/", .handler = z_server_metrics.wrap("/", index) }; routes_len += 1;
     routes_buf[routes_len] = .{ .method = .GET, .path = "/health", .handler = z_server_metrics.wrap("/health", health) }; routes_len += 1;
@@ -919,6 +938,9 @@ fn runServer(allocator: std.mem.Allocator, args: []const [:0]const u8) anyerror!
     if (cfg.token.enabled) {
         routes_buf[routes_len] = .{ .method = .POST, .path = cfg.token.endpoint_path, .handler = z_server_metrics.wrap("/auth/token", handleTokenEndpoint) }; routes_len += 1;
         routes_buf[routes_len] = .{ .method = .POST, .path = cfg.token.refresh_endpoint_path, .handler = z_server_metrics.wrap("/auth/refresh", handleRefreshEndpoint) }; routes_len += 1;
+    }
+    if (cfg.users.enabled) {
+        routes_buf[routes_len] = .{ .method = .POST, .path = "/auth/register", .handler = z_server_metrics.wrap("/auth/register", handleRegister) }; routes_len += 1;
     }
     if (cfg.metrics.enabled) {
         const m_path = if (cfg.metrics.path.len > 0) cfg.metrics.path else "/metrics";
@@ -1045,6 +1067,65 @@ pub fn handleRefreshEndpoint(app: *App, req: *httpz.Request, res: *httpz.Respons
         return te.handleRefresh(req, res);
     }
     res.status = 404;
+}
+
+pub fn handleRegister(app: *App, req: *httpz.Request, res: *httpz.Response) anyerror!void {
+    if (app.users == null) {
+        res.status = 404;
+        return;
+    }
+    const body = req.body() orelse {
+        res.status = 400;
+        try res.json(.{ .@"error" = "missing_body" }, .{});
+        return;
+    };
+    const RegisterReq = struct {
+        email: ?[]const u8 = null,
+        password: ?[]const u8 = null,
+    };
+    const parsed = std.json.parseFromSlice(RegisterReq, req.arena, body, .{ .ignore_unknown_fields = true }) catch {
+        res.status = 400;
+        try res.json(.{ .@"error" = "invalid_json" }, .{});
+        return;
+    };
+    defer parsed.deinit();
+
+    const email = parsed.value.email orelse {
+        res.status = 400;
+        try res.json(.{ .@"error" = "missing_email" }, .{});
+        return;
+    };
+    const password = parsed.value.password orelse {
+        res.status = 400;
+        try res.json(.{ .@"error" = "missing_password" }, .{});
+        return;
+    };
+
+    var user = app.users.?.register(email, password) catch |err| switch (err) {
+        error.InvalidEmail => {
+            res.status = 400;
+            try res.json(.{ .@"error" = "invalid_email" }, .{});
+            return;
+        },
+        error.InvalidPassword => {
+            res.status = 400;
+            try res.json(.{ .@"error" = "invalid_password" }, .{});
+            return;
+        },
+        error.EmailAlreadyRegistered => {
+            res.status = 409;
+            try res.json(.{ .@"error" = "email_already_registered" }, .{});
+            return;
+        },
+        else => return err,
+    };
+    defer user.deinit(app.users.?.allocator);
+
+    res.status = 201;
+    try res.json(.{
+        .user_id = user.id,
+        .email = user.email,
+    }, .{});
 }
 
 pub fn handleMetricsEndpoint(app: *App, req: *httpz.Request, res: *httpz.Response) anyerror!void {
