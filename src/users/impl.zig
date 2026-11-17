@@ -1,6 +1,15 @@
 const std = @import("std");
 const z_server_db = @import("z_server_db");
 const argon2 = @import("argon2.zig");
+const session = @import("session.zig");
+
+pub fn getUnixTimestamp() i64 {
+    var ts: std.posix.timespec = undefined;
+    if (std.os.linux.clock_gettime(std.os.linux.CLOCK.REALTIME, &ts) == 0) {
+        return ts.sec;
+    }
+    return 0;
+}
 
 pub const PasswordConfig = argon2.PasswordConfig;
 
@@ -17,8 +26,32 @@ pub const User = struct {
     }
 };
 
+pub const Session = struct {
+    id: i64,
+    session_id: []const u8,
+    user_id: i64,
+    expires_at: i64,
+    created_at: i64,
+
+    pub fn deinit(self: *Session, allocator: std.mem.Allocator) void {
+        allocator.free(self.session_id);
+    }
+};
+
+pub const SessionContext = struct {
+    user_id: i64,
+    email: []const u8,
+    created_at: i64,
+
+    pub fn deinit(self: *SessionContext, allocator: std.mem.Allocator) void {
+        allocator.free(self.email);
+    }
+};
+
 pub const Options = struct {
     password_config: PasswordConfig = .{},
+    session_pepper: ?[]const u8 = null,
+    session_ttl_s: u32 = 604800,
 };
 
 pub const UsersError = error{
@@ -28,6 +61,11 @@ pub const UsersError = error{
     UserNotFound,
     Disabled,
     PasswordMismatch,
+    InvalidCredentials,
+    AccountDisabled,
+    InvalidSession,
+    MissingSessionPepper,
+    InvalidSessionPepper,
 };
 
 pub const Users = struct {
@@ -35,6 +73,8 @@ pub const Users = struct {
     io: std.Io,
     pool: *z_server_db.Pool,
     password_config: PasswordConfig,
+    session_pepper: [32]u8,
+    session_ttl_s: u32,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -42,6 +82,8 @@ pub const Users = struct {
         pool: *z_server_db.Pool,
         options: Options,
     ) !Users {
+        const pepper = try session.parseSessionPepper(options.session_pepper);
+
         var lease = try pool.acquire();
         defer lease.release();
 
@@ -58,11 +100,30 @@ pub const Users = struct {
         );
         try lease.conn.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users(email);");
 
+        try lease.conn.exec(
+            \\CREATE TABLE IF NOT EXISTS sessions (
+            \\    id INTEGER PRIMARY KEY AUTOINCREMENT,
+            \\    session_hash TEXT UNIQUE NOT NULL,
+            \\    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            \\    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+            \\    expires_at INTEGER NOT NULL,
+            \\    last_used_at INTEGER NOT NULL DEFAULT (unixepoch()),
+            \\    revoked INTEGER NOT NULL DEFAULT 0,
+            \\    ip_address TEXT,
+            \\    user_agent TEXT
+            \\);
+        );
+        try lease.conn.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_hash ON sessions(session_hash);");
+        try lease.conn.exec("CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);");
+        try lease.conn.exec("CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);");
+
         return Users{
             .allocator = allocator,
             .io = io,
             .pool = pool,
             .password_config = options.password_config,
+            .session_pepper = pepper,
+            .session_ttl_s = options.session_ttl_s,
         };
     }
 
@@ -174,6 +235,160 @@ pub const Users = struct {
         }
 
         return false;
+    }
+
+    pub fn login(
+        self: *Users,
+        email: []const u8,
+        password: []const u8,
+        ip_address: ?[]const u8,
+        user_agent: ?[]const u8,
+    ) !Session {
+        const norm_email = normalizeEmail(self.allocator, email) catch return error.InvalidCredentials;
+        defer self.allocator.free(norm_email);
+
+        validateEmail(norm_email) catch return error.InvalidCredentials;
+
+        var lease = try self.pool.acquire();
+        defer lease.release();
+
+        var stmt = try lease.conn.prepare(
+            \\SELECT id, password_hash, disabled FROM users WHERE email = ?;
+        );
+        defer stmt.finalize();
+
+        try stmt.bindText(1, norm_email);
+        if ((try stmt.step()) != .row) {
+            return error.InvalidCredentials;
+        }
+
+        const user_id = stmt.columnInt64(0);
+        const stored_hash = stmt.columnText(1);
+        const disabled = stmt.columnInt64(2) != 0;
+
+        if (disabled) {
+            return error.AccountDisabled;
+        }
+
+        const valid = argon2.verifyPassword(self.allocator, self.io, stored_hash, password) catch false;
+        if (!valid) {
+            return error.InvalidCredentials;
+        }
+
+        // C1: Always generate fresh session ID on server
+        const session_id = try session.generateSessionId(self.allocator, self.io);
+        errdefer self.allocator.free(session_id);
+
+        const sess_hash = session.hashSessionId(session_id, &self.session_pepper);
+        const now = getUnixTimestamp();
+        const expires_at = now + @as(i64, @intCast(self.session_ttl_s));
+
+        var insert_stmt = try lease.conn.prepare(
+            \\INSERT INTO sessions (session_hash, user_id, created_at, expires_at, last_used_at, revoked, ip_address, user_agent)
+            \\VALUES (?, ?, ?, ?, ?, 0, ?, ?);
+        );
+        defer insert_stmt.finalize();
+
+        try insert_stmt.bindText(1, &sess_hash);
+        try insert_stmt.bindInt64(2, user_id);
+        try insert_stmt.bindInt64(3, now);
+        try insert_stmt.bindInt64(4, expires_at);
+        try insert_stmt.bindInt64(5, now);
+        if (ip_address) |ip| {
+            try insert_stmt.bindText(6, ip);
+        } else {
+            try insert_stmt.bindNull(6);
+        }
+        if (user_agent) |ua| {
+            try insert_stmt.bindText(7, ua);
+        } else {
+            try insert_stmt.bindNull(7);
+        }
+
+        _ = try insert_stmt.step();
+        const row_id = lease.conn.lastInsertRowid();
+
+        return Session{
+            .id = row_id,
+            .session_id = session_id,
+            .user_id = user_id,
+            .expires_at = expires_at,
+            .created_at = now,
+        };
+    }
+
+    pub fn logout(self: *Users, session_id: []const u8) !void {
+        const sess_hash = session.hashSessionId(session_id, &self.session_pepper);
+
+        var lease = try self.pool.acquire();
+        defer lease.release();
+
+        var stmt = try lease.conn.prepare(
+            \\UPDATE sessions SET revoked = 1 WHERE session_hash = ? AND revoked = 0;
+        );
+        defer stmt.finalize();
+
+        try stmt.bindText(1, &sess_hash);
+        _ = try stmt.step();
+
+        if (lease.conn.changes() == 0) {
+            return error.InvalidSession;
+        }
+    }
+
+    pub fn validateSession(self: *Users, session_id: []const u8) !?SessionContext {
+        const sess_hash = session.hashSessionId(session_id, &self.session_pepper);
+
+        var lease = try self.pool.acquire();
+        defer lease.release();
+
+        var stmt = try lease.conn.prepare(
+            \\SELECT s.id, s.user_id, s.expires_at, s.last_used_at, s.revoked, u.email, u.disabled, u.created_at
+            \\FROM sessions s
+            \\JOIN users u ON s.user_id = u.id
+            \\WHERE s.session_hash = ?;
+        );
+        defer stmt.finalize();
+
+        try stmt.bindText(1, &sess_hash);
+        if ((try stmt.step()) != .row) {
+            return null;
+        }
+
+        const session_row_id = stmt.columnInt64(0);
+        const user_id = stmt.columnInt64(1);
+        const expires_at = stmt.columnInt64(2);
+        const last_used_at = stmt.columnInt64(3);
+        const revoked = stmt.columnInt64(4) != 0;
+        const email_slice = stmt.columnText(5);
+        const disabled = stmt.columnInt64(6) != 0;
+        const user_created_at = stmt.columnInt64(7);
+
+        if (revoked or disabled) {
+            return null;
+        }
+
+        const now = getUnixTimestamp();
+        if (now >= expires_at) {
+            return null;
+        }
+
+        // C4: Throttle last_used_at update to at most once per 60s
+        if (now - last_used_at >= 60) {
+            var update_stmt = try lease.conn.prepare(
+                \\UPDATE sessions SET last_used_at = ? WHERE id = ?;
+            );
+            defer update_stmt.finalize();
+            try update_stmt.bindInt64(1, now);
+            try update_stmt.bindInt64(2, session_row_id);
+            _ = try update_stmt.step();
+        }
+
+        return SessionContext{
+            .user_id = user_id,
+            .email = try self.allocator.dupe(u8, email_slice),
+            .created_at = user_created_at,
+        };
     }
 };
 

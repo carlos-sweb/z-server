@@ -5,8 +5,10 @@ const z_server_db = @import("z_server_db");
 const Pool = z_server_db.Pool;
 const Users = z_server_users.Users;
 
+const TEST_SESSION_PEPPER: []const u8 = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+
 const TEST_PASSWORD_CONFIG = z_server_users.PasswordConfig{
-    .memory_kib = 64, // fast for testing
+    .memory_kib = 1024, // fast for testing
     .iterations = 1,
     .parallelism = 1,
     .min_length = 12,
@@ -96,6 +98,7 @@ test "5. register OK -> user_id, email normalizado" {
 
     var users = try Users.init(allocator, io, &pool, .{
         .password_config = TEST_PASSWORD_CONFIG,
+        .session_pepper = TEST_SESSION_PEPPER,
     });
     defer users.deinit();
 
@@ -129,6 +132,7 @@ test "6. register duplicate email -> EmailAlreadyRegistered" {
 
     var users = try Users.init(allocator, io, &pool, .{
         .password_config = TEST_PASSWORD_CONFIG,
+        .session_pepper = TEST_SESSION_PEPPER,
     });
     defer users.deinit();
 
@@ -150,6 +154,7 @@ test "7. register email con mayusculas -> normalizado a minusculas" {
 
     var users = try Users.init(allocator, io, &pool, .{
         .password_config = TEST_PASSWORD_CONFIG,
+        .session_pepper = TEST_SESSION_PEPPER,
     });
     defer users.deinit();
 
@@ -173,6 +178,7 @@ test "8. register email invalido -> InvalidEmail" {
 
     var users = try Users.init(allocator, io, &pool, .{
         .password_config = TEST_PASSWORD_CONFIG,
+        .session_pepper = TEST_SESSION_PEPPER,
     });
     defer users.deinit();
 
@@ -193,6 +199,7 @@ test "9. register password corta -> InvalidPassword" {
 
     var users = try Users.init(allocator, io, &pool, .{
         .password_config = TEST_PASSWORD_CONFIG,
+        .session_pepper = TEST_SESSION_PEPPER,
     });
     defer users.deinit();
 
@@ -210,9 +217,297 @@ test "10. register password larga (>128) -> InvalidPassword" {
 
     var users = try Users.init(allocator, io, &pool, .{
         .password_config = TEST_PASSWORD_CONFIG,
+        .session_pepper = TEST_SESSION_PEPPER,
     });
     defer users.deinit();
 
     const long_pass: [129]u8 = @splat('A');
     try std.testing.expectError(error.InvalidPassword, users.register("eve@example.com", &long_pass));
+}
+
+test "11. generateSessionId returns 51+ chars, zs_sess_ prefix" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const id = try z_server_users.generateSessionId(allocator, io);
+    defer allocator.free(id);
+
+    try std.testing.expect(id.len >= 51);
+    try std.testing.expect(std.mem.startsWith(u8, id, "zs_sess_"));
+}
+
+test "12. hashSessionId is deterministic per pepper" {
+    const pepper: [32]u8 = @splat(0xaa);
+    const id = "zs_sess_abcdef123456";
+    const h1 = z_server_users.hashSessionId(id, &pepper);
+    const h2 = z_server_users.hashSessionId(id, &pepper);
+
+    try std.testing.expectEqualStrings(&h1, &h2);
+}
+
+test "13. hashSessionId differs per pepper" {
+    const pepper1: [32]u8 = @splat(0x11);
+    const pepper2: [32]u8 = @splat(0x22);
+    const id = "zs_sess_abcdef123456";
+    const h1 = z_server_users.hashSessionId(id, &pepper1);
+    const h2 = z_server_users.hashSessionId(id, &pepper2);
+
+    try std.testing.expect(!std.mem.eql(u8, &h1, &h2));
+}
+
+test "14. login valid credentials returns session" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const path = try uniqueDbPath(allocator);
+    defer cleanupDb(allocator, path);
+
+    var pool = try Pool.init(allocator, io, .{ .path = path, .pool_size = 2 });
+    defer pool.deinit();
+
+    var users = try Users.init(allocator, io, &pool, .{
+        .password_config = TEST_PASSWORD_CONFIG,
+        .session_pepper = TEST_SESSION_PEPPER,
+    });
+    defer users.deinit();
+
+    var user = try users.register("alice@example.com", "securePassword123");
+    defer user.deinit(allocator);
+
+    var sess = try users.login("alice@example.com", "securePassword123", "127.0.0.1", "curl/8.0.0");
+    defer sess.deinit(allocator);
+
+    try std.testing.expect(sess.id >= 1);
+    try std.testing.expect(sess.user_id == user.id);
+    try std.testing.expect(sess.session_id.len >= 51);
+    try std.testing.expect(std.mem.startsWith(u8, sess.session_id, "zs_sess_"));
+    try std.testing.expect(sess.expires_at > sess.created_at);
+}
+
+test "15. login invalid email -> InvalidCredentials" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const path = try uniqueDbPath(allocator);
+    defer cleanupDb(allocator, path);
+
+    var pool = try Pool.init(allocator, io, .{ .path = path, .pool_size = 2 });
+    defer pool.deinit();
+
+    var users = try Users.init(allocator, io, &pool, .{
+        .password_config = TEST_PASSWORD_CONFIG,
+        .session_pepper = TEST_SESSION_PEPPER,
+    });
+    defer users.deinit();
+
+    const res = users.login("nonexistent@example.com", "securePassword123", null, null);
+    try std.testing.expectError(error.InvalidCredentials, res);
+}
+
+test "16. login invalid password -> InvalidCredentials" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const path = try uniqueDbPath(allocator);
+    defer cleanupDb(allocator, path);
+
+    var pool = try Pool.init(allocator, io, .{ .path = path, .pool_size = 2 });
+    defer pool.deinit();
+
+    var users = try Users.init(allocator, io, &pool, .{
+        .password_config = TEST_PASSWORD_CONFIG,
+        .session_pepper = TEST_SESSION_PEPPER,
+    });
+    defer users.deinit();
+
+    var user = try users.register("bob@example.com", "securePassword123");
+    defer user.deinit(allocator);
+
+    const res = users.login("bob@example.com", "wrongPassword456", null, null);
+    try std.testing.expectError(error.InvalidCredentials, res);
+}
+
+test "17. login disabled user -> AccountDisabled" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const path = try uniqueDbPath(allocator);
+    defer cleanupDb(allocator, path);
+
+    var pool = try Pool.init(allocator, io, .{ .path = path, .pool_size = 2 });
+    defer pool.deinit();
+
+    var users = try Users.init(allocator, io, &pool, .{
+        .password_config = TEST_PASSWORD_CONFIG,
+        .session_pepper = TEST_SESSION_PEPPER,
+    });
+    defer users.deinit();
+
+    var user = try users.register("disabled@example.com", "securePassword123");
+    defer user.deinit(allocator);
+
+    {
+        var lease = try pool.acquire();
+        defer lease.release();
+        try lease.conn.exec("UPDATE users SET disabled = 1 WHERE email = 'disabled@example.com';");
+    }
+
+    const res = users.login("disabled@example.com", "securePassword123", null, null);
+    try std.testing.expectError(error.AccountDisabled, res);
+}
+
+test "18. logout revokes session" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const path = try uniqueDbPath(allocator);
+    defer cleanupDb(allocator, path);
+
+    var pool = try Pool.init(allocator, io, .{ .path = path, .pool_size = 2 });
+    defer pool.deinit();
+
+    var users = try Users.init(allocator, io, &pool, .{
+        .password_config = TEST_PASSWORD_CONFIG,
+        .session_pepper = TEST_SESSION_PEPPER,
+    });
+    defer users.deinit();
+
+    var user = try users.register("alice@example.com", "securePassword123");
+    defer user.deinit(allocator);
+
+    var sess = try users.login("alice@example.com", "securePassword123", null, null);
+    defer sess.deinit(allocator);
+
+    try users.logout(sess.session_id);
+
+    // Logout already revoked session -> InvalidSession
+    try std.testing.expectError(error.InvalidSession, users.logout(sess.session_id));
+
+    // Logout non-existent session -> InvalidSession
+    try std.testing.expectError(error.InvalidSession, users.logout("zs_sess_nonexistent_token_12345"));
+}
+
+test "19. validateSession returns context for valid session" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const path = try uniqueDbPath(allocator);
+    defer cleanupDb(allocator, path);
+
+    var pool = try Pool.init(allocator, io, .{ .path = path, .pool_size = 2 });
+    defer pool.deinit();
+
+    var users = try Users.init(allocator, io, &pool, .{
+        .password_config = TEST_PASSWORD_CONFIG,
+        .session_pepper = TEST_SESSION_PEPPER,
+    });
+    defer users.deinit();
+
+    var user = try users.register("alice@example.com", "securePassword123");
+    defer user.deinit(allocator);
+
+    var sess = try users.login("alice@example.com", "securePassword123", null, null);
+    defer sess.deinit(allocator);
+
+    const ctx = try users.validateSession(sess.session_id);
+    try std.testing.expect(ctx != null);
+    var c = ctx.?;
+    defer c.deinit(allocator);
+
+    try std.testing.expectEqual(user.id, c.user_id);
+    try std.testing.expectEqualStrings("alice@example.com", c.email);
+    try std.testing.expect(c.created_at == user.created_at);
+}
+
+test "20. validateSession returns null for revoked" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const path = try uniqueDbPath(allocator);
+    defer cleanupDb(allocator, path);
+
+    var pool = try Pool.init(allocator, io, .{ .path = path, .pool_size = 2 });
+    defer pool.deinit();
+
+    var users = try Users.init(allocator, io, &pool, .{
+        .password_config = TEST_PASSWORD_CONFIG,
+        .session_pepper = TEST_SESSION_PEPPER,
+    });
+    defer users.deinit();
+
+    var user = try users.register("alice@example.com", "securePassword123");
+    defer user.deinit(allocator);
+
+    var sess = try users.login("alice@example.com", "securePassword123", null, null);
+    defer sess.deinit(allocator);
+
+    try users.logout(sess.session_id);
+
+    const ctx = try users.validateSession(sess.session_id);
+    try std.testing.expect(ctx == null);
+}
+
+test "21. validateSession returns null for expired" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const path = try uniqueDbPath(allocator);
+    defer cleanupDb(allocator, path);
+
+    var pool = try Pool.init(allocator, io, .{ .path = path, .pool_size = 2 });
+    defer pool.deinit();
+
+    var users = try Users.init(allocator, io, &pool, .{
+        .password_config = TEST_PASSWORD_CONFIG,
+        .session_pepper = TEST_SESSION_PEPPER,
+        .session_ttl_s = 1,
+    });
+    defer users.deinit();
+
+    var user = try users.register("alice@example.com", "securePassword123");
+    defer user.deinit(allocator);
+
+    var sess = try users.login("alice@example.com", "securePassword123", null, null);
+    defer sess.deinit(allocator);
+
+    {
+        var lease = try pool.acquire();
+        defer lease.release();
+        try lease.conn.exec("UPDATE sessions SET expires_at = 1;");
+    }
+
+    const ctx = try users.validateSession(sess.session_id);
+    try std.testing.expect(ctx == null);
+}
+
+test "22. session fixation: login twice gives different session_id" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const path = try uniqueDbPath(allocator);
+    defer cleanupDb(allocator, path);
+
+    var pool = try Pool.init(allocator, io, .{ .path = path, .pool_size = 2 });
+    defer pool.deinit();
+
+    var users = try Users.init(allocator, io, &pool, .{
+        .password_config = TEST_PASSWORD_CONFIG,
+        .session_pepper = TEST_SESSION_PEPPER,
+    });
+    defer users.deinit();
+
+    var user = try users.register("fixation@example.com", "securePassword123");
+    defer user.deinit(allocator);
+
+    var sess1 = try users.login("fixation@example.com", "securePassword123", null, null);
+    defer sess1.deinit(allocator);
+
+    var sess2 = try users.login("fixation@example.com", "securePassword123", null, null);
+    defer sess2.deinit(allocator);
+
+    // C1: New random session ID each login, never reused
+    try std.testing.expect(!std.mem.eql(u8, sess1.session_id, sess2.session_id));
+
+    // Both sessions are valid concurrently
+    const ctx1 = try users.validateSession(sess1.session_id);
+    try std.testing.expect(ctx1 != null);
+    var c1 = ctx1.?;
+    defer c1.deinit(allocator);
+    try std.testing.expectEqual(user.id, c1.user_id);
+
+    const ctx2 = try users.validateSession(sess2.session_id);
+    try std.testing.expect(ctx2 != null);
+    var c2 = ctx2.?;
+    defer c2.deinit(allocator);
+    try std.testing.expectEqual(user.id, c2.user_id);
 }

@@ -127,6 +127,19 @@ pub const Config = struct {
                 return error.MetricsRequiresAuth;
             }
         }
+
+        if (self.users.enabled) {
+            const has_session_pepper = blk: {
+                if (std.c.getenv("Z_SERVER_SESSION_PEPPER")) |val| {
+                    if (std.mem.span(val).len > 0) break :blk true;
+                }
+                break :blk false;
+            };
+            if (!has_session_pepper) {
+                std.log.err("Z_SERVER_SESSION_PEPPER is required when users.enabled=true. Generate with: openssl rand -hex 32", .{});
+                return error.MissingSessionPepper;
+            }
+        }
     }
 
     pub fn applyEnvOverrides(self: *Config, env: anytype) !void {
@@ -269,6 +282,7 @@ pub const UsersConfig = struct {
     password_parallelism: u32 = 1,
     min_password_length: u8 = 12,
     max_password_length: u16 = 128,
+    session_ttl_s: u32 = 604800,
 };
 
 fn checkFile(path: []const u8) !u32 {

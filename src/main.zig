@@ -910,7 +910,15 @@ fn runServer(allocator: std.mem.Allocator, args: []const [:0]const u8) anyerror!
 
     var users_instance: ?z_server_users.Users = null;
     if (cfg.users.enabled) {
+        const session_pepper_env = std.c.getenv("Z_SERVER_SESSION_PEPPER");
+        if (session_pepper_env == null or std.mem.span(session_pepper_env.?).len == 0) {
+            std.log.err("Z_SERVER_SESSION_PEPPER is required when users.enabled=true. Generate with: openssl rand -hex 32", .{});
+            std.process.exit(1);
+        }
+        const session_pepper_str = std.mem.span(session_pepper_env.?);
         users_instance = try z_server_users.Users.init(allocator, g_io, &app.db, .{
+            .session_pepper = session_pepper_str,
+            .session_ttl_s = cfg.users.session_ttl_s,
             .password_config = .{
                 .memory_kib = cfg.users.password_memory_kib,
                 .iterations = cfg.users.password_iterations,
@@ -941,6 +949,9 @@ fn runServer(allocator: std.mem.Allocator, args: []const [:0]const u8) anyerror!
     }
     if (cfg.users.enabled) {
         routes_buf[routes_len] = .{ .method = .POST, .path = "/auth/register", .handler = z_server_metrics.wrap("/auth/register", handleRegister) }; routes_len += 1;
+        routes_buf[routes_len] = .{ .method = .POST, .path = "/auth/login", .handler = z_server_metrics.wrap("/auth/login", handleLogin) }; routes_len += 1;
+        routes_buf[routes_len] = .{ .method = .POST, .path = "/auth/logout", .handler = z_server_metrics.wrap("/auth/logout", handleLogout) }; routes_len += 1;
+        routes_buf[routes_len] = .{ .method = .GET, .path = "/auth/whoami", .handler = z_server_metrics.wrap("/auth/whoami", handleWhoami) }; routes_len += 1;
     }
     if (cfg.metrics.enabled) {
         const m_path = if (cfg.metrics.path.len > 0) cfg.metrics.path else "/metrics";
@@ -1126,6 +1137,107 @@ pub fn handleRegister(app: *App, req: *httpz.Request, res: *httpz.Response) anye
         .user_id = user.id,
         .email = user.email,
     }, .{});
+}
+
+pub fn handleLogin(app: *App, req: *httpz.Request, res: *httpz.Response) anyerror!void {
+    const body = req.body() orelse {
+        res.status = 400;
+        try res.json(.{ .@"error" = "invalid_json" }, .{});
+        return;
+    };
+    const LoginReq = struct {
+        email: ?[]const u8 = null,
+        password: ?[]const u8 = null,
+    };
+    const parsed = std.json.parseFromSlice(LoginReq, req.arena, body, .{ .ignore_unknown_fields = true }) catch {
+        res.status = 400;
+        try res.json(.{ .@"error" = "invalid_json" }, .{});
+        return;
+    };
+    defer parsed.deinit();
+
+    const email = parsed.value.email orelse {
+        res.status = 400;
+        try res.json(.{ .@"error" = "missing_email" }, .{});
+        return;
+    };
+    const password = parsed.value.password orelse {
+        res.status = 400;
+        try res.json(.{ .@"error" = "missing_password" }, .{});
+        return;
+    };
+
+    const client_ip = z_server_metrics.extractClientIp(req, res.arena);
+    const user_agent = req.header("user-agent");
+
+    var session = app.users.?.login(email, password, client_ip, user_agent) catch |err| switch (err) {
+        error.AccountDisabled => {
+            res.status = 401;
+            try res.json(.{ .@"error" = "account_disabled" }, .{});
+            return;
+        },
+        error.InvalidCredentials => {
+            res.status = 401;
+            try res.json(.{ .@"error" = "invalid_credentials" }, .{});
+            return;
+        },
+        else => return err,
+    };
+    defer session.deinit(app.users.?.allocator);
+
+    res.status = 200;
+    try res.json(.{
+        .session_id = session.session_id,
+        .user_id = session.user_id,
+        .expires_at = session.expires_at,
+    }, .{});
+}
+
+pub fn handleLogout(app: *App, req: *httpz.Request, res: *httpz.Response) anyerror!void {
+    const token = z_server_users.extractBearerToken(req.header("authorization")) orelse {
+        res.status = 401;
+        res.header("WWW-Authenticate", "Bearer realm=\"z-server\", error=\"invalid_token\"");
+        try res.json(.{ .@"error" = "missing_token" }, .{});
+        return;
+    };
+
+    app.users.?.logout(token) catch |err| switch (err) {
+        error.InvalidSession => {
+            res.status = 401;
+            res.header("WWW-Authenticate", "Bearer realm=\"z-server\", error=\"invalid_token\"");
+            try res.json(.{ .@"error" = "invalid_session" }, .{});
+            return;
+        },
+        else => return err,
+    };
+
+    res.status = 200;
+    try res.json(.{ .revoked = true }, .{});
+}
+
+pub fn handleWhoami(app: *App, req: *httpz.Request, res: *httpz.Response) anyerror!void {
+    const token = z_server_users.extractBearerToken(req.header("authorization")) orelse {
+        res.status = 401;
+        res.header("WWW-Authenticate", "Bearer realm=\"z-server\", error=\"invalid_token\"");
+        try res.json(.{ .@"error" = "unauthorized" }, .{});
+        return;
+    };
+
+    const maybe_ctx = app.users.?.validateSession(token) catch |err| return err;
+    if (maybe_ctx) |session_ctx| {
+        var ctx = session_ctx;
+        defer ctx.deinit(app.users.?.allocator);
+        res.status = 200;
+        try res.json(.{
+            .user_id = ctx.user_id,
+            .email = ctx.email,
+            .created_at = ctx.created_at,
+        }, .{});
+    } else {
+        res.status = 401;
+        res.header("WWW-Authenticate", "Bearer realm=\"z-server\", error=\"invalid_token\"");
+        try res.json(.{ .@"error" = "unauthorized" }, .{});
+    }
 }
 
 pub fn handleMetricsEndpoint(app: *App, req: *httpz.Request, res: *httpz.Response) anyerror!void {
