@@ -353,3 +353,151 @@ test "DELETE non-existent returns 404" {
     try app.items.deleteItem(&env.app, ht.req, ht.res);
     try ht.expectStatus(404);
 }
+
+test "GET /items empty returns []" {
+    var env = try TestEnv.init();
+    defer env.deinit();
+
+    var ht = httpz.testing.init(.{});
+    defer ht.deinit();
+    ht.url("/items");
+
+    try app.items.list(&env.app, ht.req, ht.res);
+
+    try ht.expectStatus(200);
+    const body = try ht.getBody();
+    try std.testing.expectEqualStrings("[]", body);
+}
+
+test "GET /items returns multiple items ordered by id DESC" {
+    var env = try TestEnv.init();
+    defer env.deinit();
+    try insertFoo(&env);
+
+    var post2 = httpz.testing.init(.{});
+    defer post2.deinit();
+    post2.json(.{ .name = "bar", .payload = .{ .k = 2 } });
+    try app.items.create(&env.app, post2.req, post2.res);
+    try post2.expectStatus(201);
+
+    var ht = httpz.testing.init(.{});
+    defer ht.deinit();
+    ht.url("/items");
+    try app.items.list(&env.app, ht.req, ht.res);
+
+    try ht.expectStatus(200);
+    try ht.expectJson(.{
+        .{ .id = 2, .name = "bar" },
+        .{ .id = 1, .name = "foo" },
+    });
+}
+
+test "GET /items/:id falls back to string for non-json payload" {
+    var env = try TestEnv.init();
+    defer env.deinit();
+
+    {
+        var lease = try env.app.db.acquire();
+        defer lease.deinit();
+        var stmt = try lease.conn.prepare("INSERT INTO items (name, payload) VALUES (?, ?);");
+        defer stmt.finalize();
+        try stmt.bindText(1, "legacy");
+        try stmt.bindText(2, "plain-text-payload");
+        _ = try stmt.step();
+    }
+
+    var ht = httpz.testing.init(.{});
+    defer ht.deinit();
+    ht.param("id", "1");
+    try app.items.getItem(&env.app, ht.req, ht.res);
+
+    try ht.expectStatus(200);
+    try ht.expectJson(.{
+        .id = 1,
+        .name = "legacy",
+        .payload = "plain-text-payload",
+    });
+}
+
+test "wrapAuth with users enabled requires valid session across API" {
+    var env = try TestEnv.init();
+    defer env.deinit();
+
+    var users = try app.z_server_users.Users.init(env.allocator, env.app.io, &env.app.db, .{
+        .session_pepper = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        .session_ttl_s = 3600,
+        .password_config = .{
+            .memory_kib = 32,
+            .iterations = 1,
+            .parallelism = 1,
+            .min_length = 8,
+            .max_length = 128,
+        },
+    });
+    defer users.deinit();
+    env.app.users = &users;
+
+    const protected_list = app.wrapAuth("items:read", app.items.list);
+    const protected_create = app.wrapAuth("items:write", app.items.create);
+
+    // 1. Missing session -> 401
+    {
+        var ht = httpz.testing.init(.{});
+        defer ht.deinit();
+        ht.url("/items");
+        try protected_list(&env.app, ht.req, ht.res);
+        try ht.expectStatus(401);
+    }
+
+    // 2. Invalid session -> 401
+    {
+        var ht = httpz.testing.init(.{});
+        defer ht.deinit();
+        ht.url("/items");
+        ht.header("authorization", "Bearer zs_sess_invalid_token_123");
+        try protected_list(&env.app, ht.req, ht.res);
+        try ht.expectStatus(401);
+    }
+
+    // 3. Register + Login -> valid session
+    var user = try users.register("api@example.com", "strongpassword123");
+    defer user.deinit(env.allocator);
+    var sess = try users.login("api@example.com", "strongpassword123", null, null);
+    defer sess.deinit(env.allocator);
+
+    const auth_hdr = try std.fmt.allocPrint(env.allocator, "Bearer {s}", .{sess.session_id});
+    defer env.allocator.free(auth_hdr);
+
+    // 4. POST /items with valid session -> 201
+    {
+        var ht = httpz.testing.init(.{});
+        defer ht.deinit();
+        ht.url("/items");
+        ht.header("authorization", auth_hdr);
+        ht.json(.{ .name = "secured", .payload = .{ .ok = true } });
+        try protected_create(&env.app, ht.req, ht.res);
+        try ht.expectStatus(201);
+    }
+
+    // 5. GET /items with valid session -> 200
+    {
+        var ht = httpz.testing.init(.{});
+        defer ht.deinit();
+        ht.url("/items");
+        ht.header("authorization", auth_hdr);
+        try protected_list(&env.app, ht.req, ht.res);
+        try ht.expectStatus(200);
+        try ht.expectJson(.{.{ .id = 1, .name = "secured" }});
+    }
+
+    // 6. Logout revokes session -> 401
+    try users.logout(sess.session_id);
+    {
+        var ht = httpz.testing.init(.{});
+        defer ht.deinit();
+        ht.url("/items");
+        ht.header("authorization", auth_hdr);
+        try protected_list(&env.app, ht.req, ht.res);
+        try ht.expectStatus(401);
+    }
+}

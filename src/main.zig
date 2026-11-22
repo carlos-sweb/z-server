@@ -1140,6 +1140,10 @@ pub fn handleRegister(app: *App, req: *httpz.Request, res: *httpz.Response) anye
 }
 
 pub fn handleLogin(app: *App, req: *httpz.Request, res: *httpz.Response) anyerror!void {
+    if (app.users == null) {
+        res.status = 404;
+        return;
+    }
     const body = req.body() orelse {
         res.status = 400;
         try res.json(.{ .@"error" = "invalid_json" }, .{});
@@ -1194,6 +1198,10 @@ pub fn handleLogin(app: *App, req: *httpz.Request, res: *httpz.Response) anyerro
 }
 
 pub fn handleLogout(app: *App, req: *httpz.Request, res: *httpz.Response) anyerror!void {
+    if (app.users == null) {
+        res.status = 404;
+        return;
+    }
     const token = z_server_users.extractBearerToken(req.header("authorization")) orelse {
         res.status = 401;
         res.header("WWW-Authenticate", "Bearer realm=\"z-server\", error=\"invalid_token\"");
@@ -1216,6 +1224,10 @@ pub fn handleLogout(app: *App, req: *httpz.Request, res: *httpz.Response) anyerr
 }
 
 pub fn handleWhoami(app: *App, req: *httpz.Request, res: *httpz.Response) anyerror!void {
+    if (app.users == null) {
+        res.status = 404;
+        return;
+    }
     const token = z_server_users.extractBearerToken(req.header("authorization")) orelse {
         res.status = 401;
         res.header("WWW-Authenticate", "Bearer realm=\"z-server\", error=\"invalid_token\"");
@@ -1332,10 +1344,16 @@ fn extractToken(req: *httpz.Request) ?[]const u8 {
     return null;
 }
 
-fn wrapAuth(comptime required_scope: []const u8, comptime target: fn (*App, *httpz.Request, *httpz.Response) anyerror!void) fn (*App, *httpz.Request, *httpz.Response) anyerror!void {
+fn sendUnauthorized(res: *httpz.Response, msg: []const u8) !void {
+    res.status = 401;
+    res.header("WWW-Authenticate", "Bearer realm=\"z-server\"");
+    try res.json(.{ .@"error" = msg }, .{});
+}
+
+pub fn wrapAuth(comptime required_scope: []const u8, comptime target: fn (*App, *httpz.Request, *httpz.Response) anyerror!void) fn (*App, *httpz.Request, *httpz.Response) anyerror!void {
     const Wrapper = struct {
         fn handle(app_ptr: *App, req: *httpz.Request, res: *httpz.Response) anyerror!void {
-            if (app_ptr.auth == null and app_ptr.jwt_auth == null) {
+            if (app_ptr.auth == null and app_ptr.jwt_auth == null and app_ptr.users == null) {
                 return target(app_ptr, req, res);
             }
 
@@ -1352,29 +1370,19 @@ fn wrapAuth(comptime required_scope: []const u8, comptime target: fn (*App, *htt
             }
 
             const token = extractToken(req) orelse {
-                _ = z_server_auth.metrics.missing.fetchAdd(1, .monotonic);
-                res.status = 401;
-                res.header("WWW-Authenticate", "Bearer realm=\"z-server\"");
-                try res.json(.{ .@"error" = "missing or invalid authorization header" }, .{});
-                return;
+                if (app_ptr.auth != null) {
+                    _ = z_server_auth.metrics.missing.fetchAdd(1, .monotonic);
+                }
+                return sendUnauthorized(res, "missing or invalid authorization header");
             };
 
             const is_api_key = std.mem.startsWith(u8, token, "zs_live_") or std.mem.startsWith(u8, token, "zs_test_");
+            const is_session = std.mem.startsWith(u8, token, "zs_sess_");
 
             if (is_api_key) {
-                const auth_ptr = app_ptr.auth orelse {
-                    res.status = 401;
-                    res.header("WWW-Authenticate", "Bearer realm=\"z-server\"");
-                    try res.json(.{ .@"error" = "unauthorized" }, .{});
-                    return;
-                };
+                const auth_ptr = app_ptr.auth orelse return sendUnauthorized(res, "unauthorized");
 
-                const ctx = (try auth_ptr.validate(token, res.arena)) orelse {
-                    res.status = 401;
-                    res.header("WWW-Authenticate", "Bearer realm=\"z-server\"");
-                    try res.json(.{ .@"error" = "unauthorized" }, .{});
-                    return;
-                };
+                const ctx = (try auth_ptr.validate(token, res.arena)) orelse return sendUnauthorized(res, "unauthorized");
 
                 if (ctx.ip_allowlist.len > 0) {
                     const client_ip = z_server_auth.getClientIp(req, auth_ptr.options.trusted_proxies);
@@ -1390,20 +1398,15 @@ fn wrapAuth(comptime required_scope: []const u8, comptime target: fn (*App, *htt
                     try res.json(.{ .@"error" = "insufficient permissions" }, .{});
                     return;
                 }
-            } else {
-                const jwt_ptr = app_ptr.jwt_auth orelse {
-                    res.status = 401;
-                    res.header("WWW-Authenticate", "Bearer realm=\"z-server\"");
-                    try res.json(.{ .@"error" = "unauthorized" }, .{});
-                    return;
-                };
+            } else if (is_session) {
+                const users_ptr = app_ptr.users orelse return sendUnauthorized(res, "unauthorized");
 
-                const claims = (try jwt_ptr.validate(token, res.arena)) orelse {
-                    res.status = 401;
-                    res.header("WWW-Authenticate", "Bearer realm=\"z-server\"");
-                    try res.json(.{ .@"error" = "unauthorized" }, .{});
-                    return;
-                };
+                var ctx = (try users_ptr.validateSession(token)) orelse return sendUnauthorized(res, "unauthorized");
+                ctx.deinit(users_ptr.allocator);
+            } else {
+                const jwt_ptr = app_ptr.jwt_auth orelse return sendUnauthorized(res, "unauthorized");
+
+                const claims = (try jwt_ptr.validate(token, res.arena)) orelse return sendUnauthorized(res, "unauthorized");
 
                 if (!claims.hasScope(required_scope)) {
                     res.status = 403;

@@ -1,6 +1,6 @@
 # Embedding z-server as a Library
 
-`z-server` is designed as a modular Zig toolkit. Instead of forcing consumers into an all-or-nothing framework, `z-server` provides six standalone modules that can be imported independently or combined together.
+`z-server` is designed as a modular Zig toolkit. Instead of forcing consumers into an all-or-nothing framework, `z-server` provides 11 standalone modules that can be imported independently or combined together.
 
 ## Available Modules
 
@@ -16,6 +16,7 @@
 | `z_server_token` | +~10 KB | None (Pure Zig) | OAuth 2.0 Client Credentials & refresh endpoints with defensive rotation |
 | `z_server_ratelimit` | +~15 KB | None (Pure Zig) | Token Bucket HTTP rate limiting with IETF headers |
 | `z_server_metrics` | +~18 KB | None (Pure Zig) | Prometheus Text 0.0.4 metrics exposition with route wrapping |
+| `z_server_users` | +~40 KB | None (Pure Zig) | Human user authentication (Argon2id password hashing + HMAC-SHA256 sessions) |
 
 ---
 

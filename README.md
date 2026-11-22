@@ -2,7 +2,7 @@
 
 ![Zig 0.17.0](https://img.shields.io/badge/Zig-0.17.0-orange)
 ![Version v1.0.1](https://img.shields.io/badge/version-v1.0.1-blue)
-![Tests 133/133](https://img.shields.io/badge/tests-133%2F133-green)
+![Tests 159/159](https://img.shields.io/badge/tests-159%2F159-green)
 ![Binary 2.4 MB](https://img.shields.io/badge/binary-2.4MB%20static-blue)
 ![License MIT](https://img.shields.io/badge/license-MIT-green)
 
@@ -40,7 +40,7 @@ curl http://127.0.0.1:8080/health
 # → {"ok":true,"version":"1.0.1","uptime_s":1,"db_ok":true,"cache_ok":true}
 ```
 
-Run test suite (133 tests passing):
+Run test suite (159 tests passing):
 
 ```bash
 zig build test --summary all
@@ -56,29 +56,34 @@ z-server uses a versioned JSON configuration schema (`$schema_version: 2`) with 
   "server": {
     "bind": "127.0.0.1:8080"
   },
-  "db": {
+  "sqlite": {
     "path": "data/app.db",
     "pool_size": 16,
+    "synchronous": "NORMAL",
     "busy_timeout_ms": 5000
   },
   "cache": {
-    "capacity": 10000,
-    "ttl_seconds": 300
+    "nshards": 512,
+    "default_ttl_s": 60,
+    "max_value_bytes": 32768
   },
   "tls": {
     "enabled": false,
     "bind": "127.0.0.1:8443",
-    "cert_file": "certs/server.crt",
-    "key_file": "certs/server.key"
+    "cert_path": "certs/server.crt",
+    "key_path": "certs/server.key"
   },
   "auth": {
     "enabled": true,
-    "header": "authorization",
-    "allow_x_api_key": true
+    "require_https": true
   },
   "jwt": {
     "enabled": true,
-    "clock_skew_seconds": 60
+    "ttl_seconds": 900
+  },
+  "users": {
+    "enabled": false,
+    "session_ttl_s": 604800
   },
   "metrics": {
     "enabled": true,
@@ -94,19 +99,24 @@ Environment variables always override configuration file fields:
 - `Z_SERVER_BIND`: Server bind address (`ip:port`).
 - `Z_SERVER_AUTH_PEPPER`: Secret pepper for HMAC-SHA256 API Key verification (64 hex or 44 base64 chars).
 - `Z_SERVER_JWT_SECRET`: Secret key for HS256 JWT signatures.
+- `Z_SERVER_SESSION_PEPPER`: Secret 32-byte pepper for HMAC-SHA256 user session hashing (required when `users.enabled=true`).
 
 ## HTTP API Endpoints
 
 | Method | Path | Auth Required | Description |
 | --- | --- | --- | --- |
 | `GET` | `/health` | No | Operational status, version, uptime, and component health |
+| `POST` | `/auth/register` | No | Register human user account (Argon2id password hash, when `users.enabled=true`) |
+| `POST` | `/auth/login` | No | Authenticate email/password and issue opaque session (`zs_sess_...`) |
+| `POST` | `/auth/logout` | Session | Revoke active user session (`Authorization: Bearer zs_sess_...`) |
+| `GET` | `/auth/whoami` | Session | Return authenticated user identity (`user_id`, `email`, `created_at`) |
 | `POST` | `/auth/token` | API Key | OAuth 2.0 Client Credentials token exchange (returns JWT + refresh token) |
 | `POST` | `/auth/refresh` | Refresh Token | OAuth 2.0 token refresh with optional rotation (returns new JWT + rotated refresh token) |
-| `GET` | `/items` | Dual (API Key or JWT) | List items (cache-aside with Pogocache + SQLite) |
-| `GET` | `/items/:id` | Dual (API Key or JWT) | Fetch item by ID |
-| `POST` | `/items` | Dual (API Key or JWT) | Create new item |
-| `PUT` | `/items/:id` | Dual (API Key or JWT) | Update item |
-| `DELETE` | `/items/:id` | Dual (API Key or JWT) | Delete item and evict from cache |
+| `GET` | `/items` | API Key, JWT, or Session | List items (direct SQLite JSON1 response) |
+| `GET` | `/items/:id` | API Key, JWT, or Session | Fetch item by ID (cache-aside with Pogocache + SQLite JSON1) |
+| `POST` | `/items` | API Key, JWT, or Session | Create new item |
+| `PUT` | `/items/:id` | API Key, JWT, or Session | Update item and invalidate cache |
+| `DELETE` | `/items/:id` | API Key, JWT, or Session | Delete item and evict from cache |
 | `GET` | `/metrics` | Configurable | Prometheus text format v0.0.4 metrics |
 
 ## Benchmarks (The 690x Story)
@@ -157,7 +167,7 @@ Exchange a refresh token for a new JWT via POST /auth/refresh with optional rota
 
 ## Module Ecosystem
 
-`z-server` is structured as a collection of 10 standalone, independently reusable Zig package manager modules:
+`z-server` is structured as a collection of 11 standalone, independently reusable Zig package manager modules:
 
 | Module | Size | C deps | Purpose |
 | --- | --- | --- | --- |
@@ -171,6 +181,7 @@ Exchange a refresh token for a new JWT via POST /auth/refresh with optional rota
 | `z_server_token` | +5 KB | none | OAuth Client Credentials + refresh |
 | `z_server_ratelimit` | +20 KB | none | Token bucket rate limiter |
 | `z_server_metrics` | +135 KB | none | Prometheus metrics |
+| `z_server_users` | +40 KB | none | Human user auth (Argon2id + sessions) |
 
 To consume individual modules in your own Zig projects, see [docs/embedding.md](docs/embedding.md).
 
@@ -239,6 +250,7 @@ TCP Socket
 
 - [docs/embedding.md](docs/embedding.md) — Using z_server modules as libraries
 - [docs/auth.md](docs/auth.md) — API Key authentication and management
+- [docs/users.md](docs/users.md) — Human user authentication (Argon2id + sessions)
 - [docs/jwt.md](docs/jwt.md) — JWT authentication and token verification
 - [docs/oauth.md](docs/oauth.md) — OAuth 2.0 Client Credentials flow
 - [docs/ratelimit.md](docs/ratelimit.md) — Token bucket rate limiting

@@ -53,6 +53,7 @@ Enable user authentication under the `users` section of `config.json` (Schema v2
 - **HMAC-SHA256 Hashing:** Raw session IDs are never stored in the database. Only HMAC-SHA256 digests computed with `Z_SERVER_SESSION_PEPPER` are persisted (`session_hash`). A database leak does not expose active session tokens.
 - **Session Fixation Prevention (C1):** Every login strictly issues a fresh server-generated `session_id`. Client-provided session identifiers are never reused or accepted.
 - **Activity Throttling (C4):** `last_used_at` timestamps in SQLite are throttled to update at most once per 60 seconds per session, avoiding write contention.
+- **Global API Protection (`wrapAuth`):** When `users.enabled = true`, protected API endpoints (`/items`, `/items/:id`, and `/metrics` when `require_auth = true`) accept `Authorization: Bearer zs_sess_...` alongside API Keys and JWTs. Missing, expired, or revoked sessions are rejected with `401 Unauthorized`.
 
 ---
 

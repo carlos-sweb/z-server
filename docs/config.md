@@ -52,11 +52,36 @@ The JSON configuration format has the following top-level structure:
     "max_conns": 256
   },
   "auth": {
+    "enabled": true,
+    "require_https": true,
     "trusted_proxies": []
   },
+  "jwt": {
+    "enabled": false,
+    "ttl_seconds": 900,
+    "require_https": true,
+    "denylist_cache_ttl_seconds": 5
+  },
   "token": {
+    "enabled": false,
+    "endpoint_path": "/auth/token",
     "refresh_endpoint_path": "/auth/refresh",
     "rotate_refresh_on_refresh": true
+  },
+  "users": {
+    "enabled": false,
+    "password_memory_kib": 19456,
+    "password_iterations": 2,
+    "password_parallelism": 1,
+    "min_password_length": 12,
+    "max_password_length": 128,
+    "session_ttl_s": 604800
+  },
+  "metrics": {
+    "enabled": true,
+    "path": "/metrics",
+    "require_auth": false,
+    "allowed_cidrs": ["127.0.0.1/32"]
   },
   "logging": {
     "level": "info"
@@ -90,12 +115,16 @@ Environment variables take precedence over settings in the configuration file:
 | `server.handler_threads` | `Z_SERVER_HANDLER_THREADS` | Integer `1..128` |
 | `sqlite.pool_size` | `Z_SERVER_SQLITE_POOL` | Integer `1..128` |
 | `sqlite.synchronous` | `Z_SERVER_SQLITE_SYNCHRONOUS` | `OFF`, `NORMAL`, `FULL`, `EXTRA` |
+| `auth.pepper` | `Z_SERVER_AUTH_PEPPER` | 64 hex chars or 44 base64 chars |
+| `auth.trusted_proxies` | `Z_SERVER_TRUSTED_PROXIES` | Comma-separated IP/CIDR list |
+| `jwt` secret | `Z_SERVER_JWT_SECRET` | Secret string (>= 32 bytes) |
+| `users` session pepper | `Z_SERVER_SESSION_PEPPER` | 64 hex, 44 base64, or 43 base64url chars |
 
 > **Security Note:** `Z_SERVER_TLS_CERT_PATH` and `Z_SERVER_TLS_KEY_PATH` are explicitly **prohibited** in environment variables to prevent certificate/key paths leaking through `/proc/$PID/environ`. Attempting to set them will cause immediate exit with `TlsPathsNotAllowedInEnv`.
 
 ### Validation Rules
 
-- `schema_version`: Must be `<= 1`.
+- `schema_version`: Must be `<= 2`.
 - `server.handler_threads`: Must be in range `1..128` if provided.
 - `sqlite.pool_size`: Must be in range `1..128` if provided.
 - `cache.nshards`: Must be in range `1..65535`.

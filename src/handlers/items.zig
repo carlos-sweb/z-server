@@ -9,10 +9,11 @@ const busy_delays_ms = [_]u64{ 2, 5, 10, 20, 50 };
 
 pub fn list(app: *App, _: *httpz.Request, res: *httpz.Response) !void {
     // Uncached on purpose (last 100 rows, no X-Cache). HIT/MISS is only on GET /items/:id.
-    const rows = retry(app, listOnce, .{ app, res.arena }) catch |err| {
+    const body_json = retry(app, listOnce, .{ app, res.arena }) catch |err| {
         return sendBusyOrError(res, err);
     };
-    try res.json(rows, .{});
+    res.content_type = .JSON;
+    res.body = body_json;
 }
 
 pub fn getItem(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
@@ -30,16 +31,14 @@ pub fn getItem(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
         return;
     }
 
-    const item = retry(app, getOnce, .{ app, res.arena, id }) catch |err| {
+    const body_json = (retry(app, getOnce, .{ app, res.arena, id }) catch |err| {
         return sendBusyOrError(res, err);
-    };
-    const row = item orelse {
+    }) orelse {
         res.status = 404;
         try res.json(.{ .@"error" = "not found" }, .{});
         return;
     };
 
-    const body_json = try std.json.Stringify.valueAlloc(res.arena, row, .{});
     res.header("X-Cache", "MISS");
     res.content_type = .JSON;
     res.body = body_json;
@@ -58,11 +57,12 @@ pub fn create(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
         return;
     };
 
-    const id = retry(app, insertOnce, .{ app, parsed.name, parsed.payload }) catch |err| {
+    const body_json = retry(app, insertOnce, .{ app, res.arena, parsed.name, parsed.payload }) catch |err| {
         return sendBusyOrError(res, err);
     };
     res.status = 201;
-    try res.json(.{ .id = id }, .{});
+    res.content_type = .JSON;
+    res.body = body_json;
 }
 
 pub fn putItem(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
@@ -73,29 +73,19 @@ pub fn putItem(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
         return;
     };
 
-    const changed = retry(app, updateOnce, .{ app, id, parsed.name, parsed.payload }) catch |err| {
+    const body_json = (retry(app, updateOnce, .{ app, res.arena, id, parsed.name, parsed.payload }) catch |err| {
         return sendBusyOrError(res, err);
-    };
-    if (changed == 0) {
+    }) orelse {
         res.status = 404;
         try res.json(.{ .@"error" = "not found" }, .{});
         return;
-    }
+    };
 
     const key = try std.fmt.allocPrint(res.arena, "item:{d}", .{id});
     app.cache.delete(key) catch |err| {
         std.log.warn("cache delete failed for {s}: {}", .{ key, err });
     };
 
-    const item = retry(app, getOnce, .{ app, res.arena, id }) catch |err| {
-        return sendBusyOrError(res, err);
-    };
-    const row = item orelse {
-        res.status = 404;
-        try res.json(.{ .@"error" = "not found" }, .{});
-        return;
-    };
-    const body_json = try std.json.Stringify.valueAlloc(res.arena, row, .{});
     res.content_type = .JSON;
     res.body = body_json;
 }
@@ -153,89 +143,65 @@ fn parseCreateBody(req: *httpz.Request) !CreateBody {
     return .{ .name = name, .payload = payload };
 }
 
-const ListRow = struct {
-    id: i64,
-    name: []const u8,
-    created_at: i64,
-};
+const item_json_expr =
+    "json_object(" ++
+    "'id', id, " ++
+    "'name', name, " ++
+    "'payload', CASE WHEN json_valid(payload) THEN json(payload) ELSE payload END, " ++
+    "'created_at', created_at, " ++
+    "'updated_at', updated_at" ++
+    ")";
 
-const ItemRow = struct {
-    id: i64,
-    name: []const u8,
-    payload: std.json.Value,
-    created_at: i64,
-    updated_at: i64,
-};
-
-fn listOnce(app: *App, allocator: std.mem.Allocator) ![]ListRow {
+fn listOnce(app: *App, allocator: std.mem.Allocator) ![]const u8 {
     var lease = try app.db.acquire();
     defer lease.deinit();
     const conn = lease.conn;
     var stmt = try conn.prepare(
-        "SELECT id, name, created_at FROM items ORDER BY id DESC LIMIT 100;",
+        "SELECT COALESCE(json_group_array(json_object('id', id, 'name', name, 'created_at', created_at)), '[]') " ++
+            "FROM (SELECT id, name, created_at FROM items ORDER BY id DESC LIMIT 100);",
     );
     defer stmt.finalize();
 
-    var rows: std.ArrayList(ListRow) = .empty;
-    while (try stmt.step() == .row) {
-        try rows.append(allocator, .{
-            .id = stmt.columnInt64(0),
-            .name = try stmt.copyText(1, allocator),
-            .created_at = stmt.columnInt64(2),
-        });
-    }
-    return rows.items;
+    if (try stmt.step() != .row) return "[]";
+    return try stmt.copyText(0, allocator);
 }
 
-fn getOnce(app: *App, allocator: std.mem.Allocator, id: u32) !?ItemRow {
+fn getOnce(app: *App, allocator: std.mem.Allocator, id: u32) !?[]const u8 {
     var lease = try app.db.acquire();
     defer lease.deinit();
     const conn = lease.conn;
-    var stmt = try conn.prepare(
-        "SELECT id, name, payload, created_at, updated_at FROM items WHERE id = ?;",
-    );
+    var stmt = try conn.prepare("SELECT " ++ item_json_expr ++ " FROM items WHERE id = ?;");
     defer stmt.finalize();
     try stmt.bindInt64(1, id);
     if (try stmt.step() != .row) return null;
-
-    const payload_text = try stmt.copyText(2, allocator);
-    const payload = std.json.parseFromSliceLeaky(std.json.Value, allocator, payload_text, .{}) catch
-        std.json.Value{ .string = payload_text };
-
-    return .{
-        .id = stmt.columnInt64(0),
-        .name = try stmt.copyText(1, allocator),
-        .payload = payload,
-        .created_at = stmt.columnInt64(3),
-        .updated_at = stmt.columnInt64(4),
-    };
+    return try stmt.copyText(0, allocator);
 }
 
-fn insertOnce(app: *App, name: []const u8, payload: []const u8) !i64 {
+fn insertOnce(app: *App, allocator: std.mem.Allocator, name: []const u8, payload: []const u8) ![]const u8 {
     var lease = try app.db.acquire();
     defer lease.deinit();
     const conn = lease.conn;
-    var stmt = try conn.prepare("INSERT INTO items (name, payload) VALUES (?, ?);");
+    var stmt = try conn.prepare("INSERT INTO items (name, payload) VALUES (?, ?) RETURNING json_object('id', id);");
     defer stmt.finalize();
     try stmt.bindText(1, name);
     try stmt.bindText(2, payload);
-    _ = try stmt.step();
-    return conn.lastInsertRowid();
+    if (try stmt.step() != .row) return error.Other;
+    return try stmt.copyText(0, allocator);
 }
 
-fn updateOnce(app: *App, id: u32, name: []const u8, payload: []const u8) !i32 {
+fn updateOnce(app: *App, allocator: std.mem.Allocator, id: u32, name: []const u8, payload: []const u8) !?[]const u8 {
     var lease = try app.db.acquire();
     defer lease.deinit();
     const conn = lease.conn;
     var stmt = try conn.prepare(
-        "UPDATE items SET name = ?, payload = ?, updated_at = unixepoch() WHERE id = ?;",
+        "UPDATE items SET name = ?, payload = ?, updated_at = unixepoch() WHERE id = ? RETURNING " ++ item_json_expr ++ ";",
     );
     defer stmt.finalize();
     try stmt.bindText(1, name);
     try stmt.bindText(2, payload);
     try stmt.bindInt64(3, id);
-    _ = try stmt.step();
-    return conn.changes();
+    if (try stmt.step() != .row) return null;
+    return try stmt.copyText(0, allocator);
 }
 
 fn deleteOnce(app: *App, id: u32) !i32 {

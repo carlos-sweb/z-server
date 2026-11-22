@@ -1,5 +1,20 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- **`z_server_users` module**: Human user authentication with Argon2id password hashing, normalized email storage, `users` and `sessions` SQLite tables, `Z_SERVER_SESSION_PEPPER` fail-fast enforcement, and endpoints `POST /auth/register`, `POST /auth/login`, `POST /auth/logout`, `GET /auth/whoami`.
+- **Global session validation in `wrapAuth`**: Protected API routes (`/items`, `/items/:id`, and `/metrics` when `require_auth=true`) now validate `Bearer zs_sess_...` session tokens when `users.enabled=true`, returning `401 Unauthorized` when missing, expired, or revoked.
+
+### Changed
+
+- **Direct SQLite JSON1 responses in `items` handlers**: `GET /items`, `GET /items/:id`, `POST /items`, and `PUT /items/:id` now generate JSON directly in SQLite (`json_object`, `json_group_array`, `json_valid`, and `RETURNING`), eliminating intermediate Zig struct allocations and JSON re-serialization.
+
+### Tests
+
+159/159 passing across all 13 test suites.
+
 ## v1.0.1 (2026-11-16)
 
 Auth-extend release. Closes the authentication block with mTLS, per-key IP allowlist, and refresh token rotation.
