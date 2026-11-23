@@ -204,3 +204,33 @@ export Z_SERVER_JWT_SECRET=$(openssl rand -hex 32)
 | **Revoked Token Replay** | Denylist table `revoked_jwt` checks `jti` on each request, cached with Pogocache for sub-millisecond lookups. Periodic `cleanup()` purges expired denylist records. |
 | **Token Leakage in Logs** | Logging records only `jti`, `sub`, and failure codes; full JWT strings are never printed to stdout/stderr. |
 | **Man-in-the-Middle Eavesdropping** | Enforces `X-Forwarded-Proto: https` check on HTTP requests when `require_https` is enabled. |
+
+---
+
+## Asymmetric JWTs (`EdDSA`, `ES256`) & JWKS Endpoint
+
+`z_server_jwt` supports asymmetric signing and verification in pure Zig alongside `HS256`:
+
+- **`EdDSA`** (`Ed25519`): Fast, constant-time, 64-byte signatures (`kty: "OKP", crv: "Ed25519"`).
+- **`ES256`** (`ECDSA P-256 + SHA-256`): Standard NIST curve (`kty: "EC", crv: "P-256"`).
+- **`GET /.well-known/jwks.json`**: When `jwt.jwks_enabled = true`, exposes the active public JWK set (returns `{"keys":[]}` if `HS256` is configured so symmetric keys are never leaked).
+
+### Configuration
+```json
+"jwt": {
+  "enabled": true,
+  "algorithm": "EdDSA",
+  "kid": "prod-ed-2026-01",
+  "jwks_enabled": true
+}
+```
+
+### Human Session ↔ JWT Integration
+- Set `users.issue_jwt_on_login: true` to return `access_token` and `refresh_token` in `POST /auth/login`.
+- Or exchange an active `zs_session` on demand via `POST /auth/session-token` (protected by CSRF when authenticated via cookie).
+
+### Security Warnings
+> [!CAUTION]
+> - **Algorithm Confusion Protection:** `z_server_jwt` strictly whitelists the configured `jwt.algorithm` and rejects tokens with `alg: none` or mismatched algorithms.
+> - **Never use `HS256` with `jwks_enabled` expecting public key distribution:** Symmetric secrets cannot be safely published.
+

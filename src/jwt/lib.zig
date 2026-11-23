@@ -2,12 +2,15 @@ const std = @import("std");
 
 pub const impl = @import("impl.zig");
 pub const refresh = @import("refresh.zig");
+pub const asymmetric = @import("asymmetric.zig");
 
 pub const Authenticator = impl.Authenticator;
 pub const Token = impl.Token;
 pub const Options = impl.Options;
 pub const Claims = impl.Claims;
 pub const JwtError = impl.JwtError;
+pub const Algorithm = asymmetric.Algorithm;
+pub const AsymmetricSigner = asymmetric.AsymmetricSigner;
 
 pub const RefreshTokenResult = refresh.RefreshTokenResult;
 pub const RefreshTokenClaims = refresh.RefreshTokenClaims;

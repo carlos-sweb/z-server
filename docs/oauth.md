@@ -264,3 +264,71 @@ JTI=$(echo "$TOKEN" | cut -d. -f2 | base64 -d 2>/dev/null | jq -r .jti)
 ```
 
 The `jti` is inserted into SQLite table `revoked_jwt` and cached in Pogocache. Subsequent API calls with this token are rejected with `HTTP 401 Unauthorized`.
+
+---
+
+## Authorization Code + PKCE (RFC 7636)
+
+For interactive web apps (SPAs), mobile apps, and native CLIs, `z-server` supports **OAuth 2.0 Authorization Code with PKCE (`S256`)** integrated with `z_server_users` sessions and `z_server_jwt`.
+
+### 1. Configuration
+
+Enable `auth_code_enabled` under `token` (requires `token.enabled`, `jwt.enabled`, and `users.enabled` to be `true`):
+
+```json
+"token": {
+  "enabled": true,
+  "endpoint_path": "/auth/token",
+  "refresh_endpoint_path": "/auth/refresh",
+  "rotate_refresh_on_refresh": true,
+  "auth_code_enabled": true,
+  "authorize_endpoint_path": "/auth/authorize",
+  "auth_code_ttl_s": 120,
+  "require_pkce": true,
+  "allow_plain_pkce": false
+}
+```
+
+### 2. Register an OAuth Client via CLI
+
+```bash
+export Z_SERVER_JWT_SECRET="abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+
+# Public client (SPA / mobile, no client_secret, PKCE required)
+./zig-out/bin/z-server create-oauth-client \
+  --name "My SPA" \
+  --redirect-uri "https://app.example.com/callback" \
+  --scopes "items:read items:write"
+
+# Confidential backend client (emits client_secret)
+./zig-out/bin/z-server create-oauth-client \
+  --name "Backend Web App" \
+  --redirect-uri "https://web.example.com/callback" \
+  --scopes "items:read" \
+  --confidential
+```
+
+### 3. Flow Overview
+
+1. **Client generates PKCE pair**:
+   - `code_verifier`: 43–128 random chars from `[A-Za-z0-9\-._~]`.
+   - `code_challenge = BASE64URL_NOPAD(SHA256(code_verifier))`.
+2. **Authorization request (`GET /auth/authorize`)**:
+   - Client navigates user to `/auth/authorize?response_type=code&client_id=...&redirect_uri=...&scope=items:read&state=...&code_challenge=...&code_challenge_method=S256`.
+   - Requires an active `z_server_users` session (`zs_session` cookie or `Bearer`).
+   - Non-trusted clients render an HTML consent form (`POST /auth/authorize` protected by CSRF); `--trusted` clients redirect immediately.
+   - Server issues a single-use `zs_code_...` (TTL 120s) and responds `302` to `<redirect_uri>?code=...&state=...`.
+3. **Token exchange (`POST /auth/token`)**:
+   - Client sends `application/x-www-form-urlencoded` (or JSON) with `grant_type=authorization_code`, `code`, `redirect_uri`, `client_id`, and `code_verifier`.
+   - Server atomically consumes the code, verifies `SHA256(code_verifier) == code_challenge` in constant time, and returns `{ access_token, refresh_token, token_type, expires_in, scope }`.
+
+### Advantages, Limitations & Security Alerts
+
+- **Advantages:** Eliminates `client_secret` exposure in SPAs/mobile apps, prevents authorization code interception via `S256` PKCE, enforces atomic single-use codes, and prevents Open Redirector attacks by rejecting unregistered `redirect_uri` values without redirecting.
+- **Limitations:** No dynamic client registration endpoint (`POST /register`); clients are registered via CLI (`create-oauth-client`). No OIDC `id_token` / `/.well-known/openid-configuration` yet.
+
+> [!CAUTION]
+> - **NEVER set `allow_plain_pkce: true` in production:** `plain` transmits the verifier in cleartext during authorization and provides no protection against code interception.
+> - **NEVER disable `require_pkce: false` for public clients:** Without PKCE, any attacker intercepting the redirect URI can exchange the authorization code.
+> - **Always generate and verify `state` on the client:** Omitting `state` exposes your client to Login CSRF attacks.
+> - **Register exact `redirect_uri` values:** `z-server` enforces exact string matching; never use broad domains or unencrypted `http://` redirect URIs in production (except loopback `127.0.0.1` for local dev).

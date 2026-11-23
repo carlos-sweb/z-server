@@ -121,6 +121,15 @@ pub const Config = struct {
             }
         }
 
+        if (self.token.auth_code_enabled) {
+            if (!self.token.enabled or !self.jwt.enabled or !self.users.enabled) {
+                return error.AuthCodeRequiresTokenJwtAndUsers;
+            }
+            if (self.token.auth_code_ttl_s == 0 or self.token.auth_code_ttl_s > 600) {
+                return error.AuthCodeTtlOutOfRange;
+            }
+        }
+
         if (self.metrics.enabled) {
             if (self.metrics.require_auth and !self.auth.enabled) {
                 std.log.err("metrics.require_auth=true requires auth.enabled=true", .{});
@@ -138,6 +147,21 @@ pub const Config = struct {
             if (!has_session_pepper) {
                 std.log.err("Z_SERVER_SESSION_PEPPER is required when users.enabled=true. Generate with: openssl rand -hex 32", .{});
                 return error.MissingSessionPepper;
+            }
+
+            if (self.users.cookie_enabled) {
+                if (!std.ascii.eqlIgnoreCase(self.users.cookie_same_site, "lax") and
+                    !std.ascii.eqlIgnoreCase(self.users.cookie_same_site, "strict") and
+                    !std.ascii.eqlIgnoreCase(self.users.cookie_same_site, "none"))
+                {
+                    return error.InvalidCookieSameSite;
+                }
+                if (std.ascii.eqlIgnoreCase(self.users.cookie_same_site, "none") and !self.users.cookie_secure) {
+                    return error.SameSiteNoneRequiresSecure;
+                }
+                if (!self.users.cookie_secure) {
+                    std.log.warn("users.cookie_secure=false: session cookies may travel over plaintext HTTP; use only in local development", .{});
+                }
             }
         }
     }
@@ -257,6 +281,9 @@ pub const JwtConfig = struct {
     ttl_seconds: u32 = 900,
     require_https: bool = true,
     denylist_cache_ttl_seconds: u32 = 5,
+    algorithm: []const u8 = "HS256",
+    kid: []const u8 = "default",
+    jwks_enabled: bool = false,
 };
 
 pub const TokenConfig = struct {
@@ -266,6 +293,11 @@ pub const TokenConfig = struct {
     rotate_refresh_on_refresh: bool = true,
     rate_limit_ip_per_min: u32 = 30,
     rate_limit_key_per_min: u32 = 60,
+    auth_code_enabled: bool = false,
+    authorize_endpoint_path: []const u8 = "/auth/authorize",
+    auth_code_ttl_s: u32 = 120,
+    require_pkce: bool = true,
+    allow_plain_pkce: bool = false,
 };
 
 pub const MetricsConfig = struct {
@@ -283,6 +315,26 @@ pub const UsersConfig = struct {
     min_password_length: u8 = 12,
     max_password_length: u16 = 128,
     session_ttl_s: u32 = 604800,
+    cookie_enabled: bool = true,
+    cookie_name: []const u8 = "zs_session",
+    cookie_path: []const u8 = "/",
+    cookie_domain: ?[]const u8 = null,
+    cookie_secure: bool = true,
+    cookie_same_site: []const u8 = "lax",
+    csrf_enabled: bool = true,
+    csrf_cookie_name: []const u8 = "zs_csrf",
+    csrf_header_name: []const u8 = "x-csrf-token",
+    // Caso 8: Account lifecycle & rate limiting
+    require_verified_email: bool = false,
+    lockout_max_attempts: u32 = 5,
+    lockout_base_seconds: u32 = 60,
+    login_rate_limit_per_min: u32 = 15,
+    register_rate_limit_per_min: u32 = 10,
+    // Caso 5: Human JWT issuance
+    issue_jwt_on_login: bool = false,
+    default_user_scopes: []const u8 = "items:read items:write",
+    // Concurrency cap for Argon2id (protects 1 vCPU / 2 GB RAM VPS)
+    max_concurrent_hashes: u32 = 4,
 };
 
 fn checkFile(path: []const u8) !u32 {

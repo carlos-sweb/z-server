@@ -29,6 +29,7 @@ pub const z_server_jwt = @import("z_server_jwt");
 pub const z_server_token = @import("z_server_token");
 pub const zargs = @import("zargs");
 pub const z_server_metrics = @import("z_server_metrics");
+pub const z_server_ratelimit = @import("z_server_ratelimit");
 pub const z_server_users = @import("z_server_users");
 pub const tls_pem = z_server_tls.pem;
 pub const tls_context = z_server_tls.context;
@@ -39,6 +40,24 @@ const PORT: u16 = 8080;
 const DB_PATH: [:0]const u8 = "data/app.db";
 const MAX_BODY_SIZE: usize = 64 * 1024;
 
+pub const CookieSameSite = enum {
+    lax,
+    strict,
+    none,
+};
+
+pub const UsersCookieConfig = struct {
+    cookie_enabled: bool = true,
+    cookie_name: []const u8 = "zs_session",
+    cookie_path: []const u8 = "/",
+    cookie_domain: ?[]const u8 = null,
+    cookie_secure: bool = true,
+    cookie_same_site: CookieSameSite = .lax,
+    csrf_enabled: bool = true,
+    csrf_cookie_name: []const u8 = "zs_csrf",
+    csrf_header_name: []const u8 = "x-csrf-token",
+};
+
 pub const App = struct {
     db: z_server_db.Pool,
     cache: cache_mod.Cache,
@@ -46,6 +65,12 @@ pub const App = struct {
     jwt_auth: ?*z_server_jwt.Authenticator = null,
     token_endpoint: ?*z_server_token.TokenEndpoint = null,
     users: ?*z_server_users.Users = null,
+    limiter: ?*z_server_ratelimit.Limiter = null,
+    users_cookie: UsersCookieConfig = .{},
+    users_issue_jwt: bool = false,
+    mfa_issuer: []const u8 = "z-server",
+    webauthn_rp_id: []const u8 = "localhost",
+    webauthn_origin: []const u8 = "https://localhost",
     metrics_registry: ?*z_server_metrics.Registry = null,
     metrics_allowed_cidrs: []const []const u8 = &.{},
     allocator: std.mem.Allocator,
@@ -105,6 +130,11 @@ pub fn main(init: std.process.Init) !void {
                 .name = "revoke-jwt",
                 .help = "Revoke a JWT token by jti and exit",
                 .action = runRevokeJwt,
+            },
+            .{
+                .name = "create-oauth-client",
+                .help = "Register an OAuth 2.0 client (PKCE / Authorization Code) and exit",
+                .action = runCreateOAuthClient,
             },
         },
         .action = runServer,
@@ -596,6 +626,118 @@ fn printRevokeJwtHelp() void {
     _ = std.c.write(1, usage.ptr, usage.len);
 }
 
+fn runCreateOAuthClient(allocator: std.mem.Allocator, args: []const [:0]const u8) anyerror!void {
+    var name: ?[]const u8 = null;
+    var redirect_uris_raw: ?[]const u8 = null;
+    var scopes: []const u8 = "items:read";
+    var is_public = true;
+    var is_trusted = false;
+    var config_path: ?[]const u8 = g_env.get("Z_SERVER_CONFIG");
+
+    const specs = &[_]zargs.Simple.OptionSpec{
+        .{ .short = 'n', .long = "name", .kind = .value },
+        .{ .long = "redirect-uri", .kind = .value },
+        .{ .short = 's', .long = "scopes", .kind = .value },
+        .{ .long = "confidential", .kind = .flag },
+        .{ .long = "trusted", .kind = .flag },
+        .{ .short = 'c', .long = "config", .kind = .value },
+        .{ .short = 'h', .long = "help", .kind = .flag },
+    };
+
+    var parser = zargs.Simple.Parser.init(args, specs);
+    while (true) {
+        const tok = parser.next();
+        switch (tok) {
+            .end => break,
+            .flag => |f| {
+                if (f.short == 'h' or (f.long != null and std.mem.eql(u8, f.long.?, "help"))) {
+                    const msg = "Usage: z-server create-oauth-client --name <name> --redirect-uri <uri1,uri2> [--scopes <scopes>] [--confidential] [--trusted] [-c <config>]\n";
+                    _ = std.c.write(1, msg.ptr, msg.len);
+                    std.process.exit(0);
+                } else if (f.long != null and std.mem.eql(u8, f.long.?, "confidential")) {
+                    is_public = false;
+                } else if (f.long != null and std.mem.eql(u8, f.long.?, "trusted")) {
+                    is_trusted = true;
+                }
+            },
+            .option => |o| {
+                if ((o.short != null and o.short.? == 'n') or (o.long != null and std.mem.eql(u8, o.long.?, "name"))) {
+                    name = o.value;
+                } else if (o.long != null and std.mem.eql(u8, o.long.?, "redirect-uri")) {
+                    redirect_uris_raw = o.value;
+                } else if ((o.short != null and o.short.? == 's') or (o.long != null and std.mem.eql(u8, o.long.?, "scopes"))) {
+                    scopes = o.value;
+                } else if ((o.short != null and o.short.? == 'c') or (o.long != null and std.mem.eql(u8, o.long.?, "config"))) {
+                    config_path = o.value;
+                }
+            },
+            else => {
+                std.log.err("invalid arguments for create-oauth-client", .{});
+                std.process.exit(1);
+            },
+        }
+    }
+
+    const client_name = name orelse {
+        std.log.err("--name is required", .{});
+        std.process.exit(1);
+    };
+    const uris_raw = redirect_uris_raw orelse {
+        std.log.err("--redirect-uri is required", .{});
+        std.process.exit(1);
+    };
+    const jwt_secret = g_env.get("Z_SERVER_JWT_SECRET") orelse {
+        std.log.err("Z_SERVER_JWT_SECRET is required", .{});
+        std.process.exit(1);
+    };
+
+    var cfg: config.Config = blk: {
+        if (config_path) |cp| {
+            break :blk try config.load(allocator, cp);
+        } else {
+            break :blk config.Config{};
+        }
+    };
+    defer cfg.deinit();
+
+    const db_path_z = try allocator.dupeSentinel(u8, cfg.sqlite.path, 0);
+    defer allocator.free(db_path_z);
+
+    var db_pool = try z_server_db.Pool.init(allocator, g_io, .{ .path = db_path_z, .pool_size = 2 });
+    defer db_pool.deinit();
+
+    var jwt_auth = try z_server_jwt.Authenticator.init(allocator, g_io, &db_pool, .{ .secret = jwt_secret });
+    defer jwt_auth.deinit();
+    try z_server_token.auth_code.initSchema(&db_pool);
+
+    var uri_list: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer uri_list.deinit(allocator);
+    var it = std.mem.splitScalar(u8, uris_raw, ',');
+    while (it.next()) |u| {
+        const t = std.mem.trim(u8, u, " \t\r\n");
+        if (t.len > 0) try uri_list.append(allocator, t);
+    }
+
+    const created = try z_server_token.auth_code.createClient(allocator, g_io, &db_pool, &jwt_auth.primary_key, .{
+        .name = client_name,
+        .redirect_uris = uri_list.items,
+        .allowed_scopes = scopes,
+        .is_public = is_public,
+        .is_trusted = is_trusted,
+    });
+    defer allocator.free(created.client_id);
+    defer if (created.client_secret) |s| allocator.free(s);
+
+    var out_buf: [1024]u8 = undefined;
+    var out_w: Io.File.Writer = .init(.stdout(), g_io, &out_buf);
+    const out = &out_w.interface;
+    try out.print("client_id={s}\n", .{created.client_id});
+    if (created.client_secret) |s| {
+        try out.print("client_secret={s}\n", .{s});
+    }
+    try out.flush();
+}
+
 fn runRevokeJwt(allocator: std.mem.Allocator, args: []const [:0]const u8) anyerror!void {
     var jti: ?[]const u8 = null;
     var config_path: ?[]const u8 = g_env.get("Z_SERVER_CONFIG");
@@ -860,6 +1002,7 @@ fn runServer(allocator: std.mem.Allocator, args: []const [:0]const u8) anyerror!
             }
             break :blk null;
         };
+        const jwt_alg = z_server_jwt.Algorithm.fromStr(cfg.jwt.algorithm) orelse .HS256;
         jwt_authenticator = z_server_jwt.Authenticator.init(allocator, g_io, &app.db, .{
             .secret = secret_val,
             .secondary_secret = sec_secret_val,
@@ -867,6 +1010,8 @@ fn runServer(allocator: std.mem.Allocator, args: []const [:0]const u8) anyerror!
             .cache = &app.cache,
             .denylist_cache_ttl_seconds = cfg.jwt.denylist_cache_ttl_seconds,
             .require_https = cfg.jwt.require_https and cfg.tls.enabled,
+            .algorithm = jwt_alg,
+            .kid = cfg.jwt.kid,
         }) catch |err| {
             std.log.err("failed to initialize JWT Authenticator: {s}", .{@errorName(err)});
             std.process.exit(1);
@@ -888,6 +1033,10 @@ fn runServer(allocator: std.mem.Allocator, args: []const [:0]const u8) anyerror!
                 .rate_limit_key_per_min = cfg.token.rate_limit_key_per_min,
                 .ttl_seconds = cfg.jwt.ttl_seconds,
                 .cache = &app.cache,
+                .auth_code_enabled = cfg.token.auth_code_enabled,
+                .auth_code_ttl_s = cfg.token.auth_code_ttl_s,
+                .require_pkce = cfg.token.require_pkce,
+                .allow_plain_pkce = cfg.token.allow_plain_pkce,
             });
         }
     }
@@ -919,6 +1068,11 @@ fn runServer(allocator: std.mem.Allocator, args: []const [:0]const u8) anyerror!
         users_instance = try z_server_users.Users.init(allocator, g_io, &app.db, .{
             .session_pepper = session_pepper_str,
             .session_ttl_s = cfg.users.session_ttl_s,
+            .require_verified_email = cfg.users.require_verified_email,
+            .lockout_max_attempts = cfg.users.lockout_max_attempts,
+            .lockout_base_seconds = cfg.users.lockout_base_seconds,
+            .default_scopes = cfg.users.default_user_scopes,
+            .max_concurrent_hashes = cfg.users.max_concurrent_hashes,
             .password_config = .{
                 .memory_kib = cfg.users.password_memory_kib,
                 .iterations = cfg.users.password_iterations,
@@ -932,8 +1086,33 @@ fn runServer(allocator: std.mem.Allocator, args: []const [:0]const u8) anyerror!
         if (users_instance) |*u| u.deinit();
     }
     app.users = if (users_instance) |*u| u else null;
+    if (cfg.users.enabled) {
+        const same_site: CookieSameSite = if (std.ascii.eqlIgnoreCase(cfg.users.cookie_same_site, "strict"))
+            .strict
+        else if (std.ascii.eqlIgnoreCase(cfg.users.cookie_same_site, "none"))
+            .none
+        else
+            .lax;
+        app.users_cookie = .{
+            .cookie_enabled = cfg.users.cookie_enabled,
+            .cookie_name = cfg.users.cookie_name,
+            .cookie_path = cfg.users.cookie_path,
+            .cookie_domain = cfg.users.cookie_domain,
+            .cookie_secure = cfg.users.cookie_secure,
+            .cookie_same_site = same_site,
+            .csrf_enabled = cfg.users.csrf_enabled,
+            .csrf_cookie_name = cfg.users.csrf_cookie_name,
+            .csrf_header_name = cfg.users.csrf_header_name,
+        };
+        app.users_issue_jwt = cfg.users.issue_jwt_on_login;
+    }
 
-    var routes_buf: [24]z_server.ServerT(*App).Route = undefined;
+    var limiter_inst = z_server_ratelimit.Limiter.init(allocator, g_io, &app.cache);
+    limiter_inst.trusted_proxies = cfg.auth.trusted_proxies;
+    defer limiter_inst.deinit();
+    app.limiter = &limiter_inst;
+
+    var routes_buf: [48]z_server.ServerT(*App).Route = undefined;
     var routes_len: usize = 0;
     routes_buf[routes_len] = .{ .method = .GET, .path = "/", .handler = z_server_metrics.wrap("/", index) }; routes_len += 1;
     routes_buf[routes_len] = .{ .method = .GET, .path = "/health", .handler = z_server_metrics.wrap("/health", health) }; routes_len += 1;
@@ -946,12 +1125,36 @@ fn runServer(allocator: std.mem.Allocator, args: []const [:0]const u8) anyerror!
     if (cfg.token.enabled) {
         routes_buf[routes_len] = .{ .method = .POST, .path = cfg.token.endpoint_path, .handler = z_server_metrics.wrap("/auth/token", handleTokenEndpoint) }; routes_len += 1;
         routes_buf[routes_len] = .{ .method = .POST, .path = cfg.token.refresh_endpoint_path, .handler = z_server_metrics.wrap("/auth/refresh", handleRefreshEndpoint) }; routes_len += 1;
+        if (cfg.token.auth_code_enabled) {
+            const authz_path = if (cfg.token.authorize_endpoint_path.len > 0) cfg.token.authorize_endpoint_path else "/auth/authorize";
+            routes_buf[routes_len] = .{ .method = .GET, .path = authz_path, .handler = z_server_metrics.wrap("/auth/authorize", z_server_ratelimit.wrap(.{ .capacity = 30, .window_seconds = 60, .by = .ip }, handleAuthorizeGet).*) }; routes_len += 1;
+            routes_buf[routes_len] = .{ .method = .POST, .path = authz_path, .handler = z_server_metrics.wrap("/auth/authorize", z_server_ratelimit.wrap(.{ .capacity = 30, .window_seconds = 60, .by = .ip }, handleAuthorizePost).*) }; routes_len += 1;
+        }
+    }
+    if (cfg.jwt.enabled and cfg.jwt.jwks_enabled) {
+        routes_buf[routes_len] = .{ .method = .GET, .path = "/.well-known/jwks.json", .handler = z_server_metrics.wrap("/.well-known/jwks.json", handleJwks) }; routes_len += 1;
     }
     if (cfg.users.enabled) {
-        routes_buf[routes_len] = .{ .method = .POST, .path = "/auth/register", .handler = z_server_metrics.wrap("/auth/register", handleRegister) }; routes_len += 1;
-        routes_buf[routes_len] = .{ .method = .POST, .path = "/auth/login", .handler = z_server_metrics.wrap("/auth/login", handleLogin) }; routes_len += 1;
+        routes_buf[routes_len] = .{ .method = .POST, .path = "/auth/register", .handler = z_server_metrics.wrap("/auth/register", z_server_ratelimit.wrap(.{ .capacity = 10, .window_seconds = 60, .by = .ip }, handleRegister).*) }; routes_len += 1;
+        routes_buf[routes_len] = .{ .method = .POST, .path = "/auth/login", .handler = z_server_metrics.wrap("/auth/login", z_server_ratelimit.wrap(.{ .capacity = 15, .window_seconds = 60, .by = .ip }, handleLogin).*) }; routes_len += 1;
         routes_buf[routes_len] = .{ .method = .POST, .path = "/auth/logout", .handler = z_server_metrics.wrap("/auth/logout", handleLogout) }; routes_len += 1;
         routes_buf[routes_len] = .{ .method = .GET, .path = "/auth/whoami", .handler = z_server_metrics.wrap("/auth/whoami", handleWhoami) }; routes_len += 1;
+        routes_buf[routes_len] = .{ .method = .GET, .path = "/auth/csrf", .handler = z_server_metrics.wrap("/auth/csrf", handleCsrf) }; routes_len += 1;
+        routes_buf[routes_len] = .{ .method = .POST, .path = "/auth/session-token", .handler = z_server_metrics.wrap("/auth/session-token", handleSessionToJwt) }; routes_len += 1;
+        routes_buf[routes_len] = .{ .method = .POST, .path = "/auth/verify-email", .handler = z_server_metrics.wrap("/auth/verify-email", z_server_ratelimit.wrap(.{ .capacity = 10, .window_seconds = 60, .by = .ip }, handleVerifyEmail).*) }; routes_len += 1;
+        routes_buf[routes_len] = .{ .method = .POST, .path = "/auth/resend-verification", .handler = z_server_metrics.wrap("/auth/resend-verification", z_server_ratelimit.wrap(.{ .capacity = 5, .window_seconds = 60, .by = .ip }, handleResendVerification).*) }; routes_len += 1;
+        routes_buf[routes_len] = .{ .method = .POST, .path = "/auth/password/forgot", .handler = z_server_metrics.wrap("/auth/password/forgot", z_server_ratelimit.wrap(.{ .capacity = 5, .window_seconds = 60, .by = .ip }, handlePasswordForgot).*) }; routes_len += 1;
+        routes_buf[routes_len] = .{ .method = .POST, .path = "/auth/password/reset", .handler = z_server_metrics.wrap("/auth/password/reset", z_server_ratelimit.wrap(.{ .capacity = 10, .window_seconds = 60, .by = .ip }, handlePasswordReset).*) }; routes_len += 1;
+        routes_buf[routes_len] = .{ .method = .POST, .path = "/auth/mfa/setup", .handler = z_server_metrics.wrap("/auth/mfa/setup", handleMfaSetup) }; routes_len += 1;
+        routes_buf[routes_len] = .{ .method = .POST, .path = "/auth/mfa/confirm", .handler = z_server_metrics.wrap("/auth/mfa/confirm", handleMfaConfirm) }; routes_len += 1;
+        routes_buf[routes_len] = .{ .method = .POST, .path = "/auth/mfa/verify", .handler = z_server_metrics.wrap("/auth/mfa/verify", z_server_ratelimit.wrap(.{ .capacity = 10, .window_seconds = 60, .by = .ip }, handleMfaVerify).*) }; routes_len += 1;
+        routes_buf[routes_len] = .{ .method = .POST, .path = "/auth/mfa/disable", .handler = z_server_metrics.wrap("/auth/mfa/disable", handleMfaDisable) }; routes_len += 1;
+        routes_buf[routes_len] = .{ .method = .POST, .path = "/auth/magic-link/request", .handler = z_server_metrics.wrap("/auth/magic-link/request", z_server_ratelimit.wrap(.{ .capacity = 5, .window_seconds = 60, .by = .ip }, handleMagicLinkRequest).*) }; routes_len += 1;
+        routes_buf[routes_len] = .{ .method = .POST, .path = "/auth/magic-link/verify", .handler = z_server_metrics.wrap("/auth/magic-link/verify", z_server_ratelimit.wrap(.{ .capacity = 10, .window_seconds = 60, .by = .ip }, handleMagicLinkVerify).*) }; routes_len += 1;
+        routes_buf[routes_len] = .{ .method = .POST, .path = "/auth/webauthn/register/options", .handler = z_server_metrics.wrap("/auth/webauthn/register/options", handleWebAuthnRegisterOptions) }; routes_len += 1;
+        routes_buf[routes_len] = .{ .method = .POST, .path = "/auth/webauthn/register/verify", .handler = z_server_metrics.wrap("/auth/webauthn/register/verify", handleWebAuthnRegisterVerify) }; routes_len += 1;
+        routes_buf[routes_len] = .{ .method = .POST, .path = "/auth/webauthn/login/options", .handler = z_server_metrics.wrap("/auth/webauthn/login/options", z_server_ratelimit.wrap(.{ .capacity = 20, .window_seconds = 60, .by = .ip }, handleWebAuthnLoginOptions).*) }; routes_len += 1;
+        routes_buf[routes_len] = .{ .method = .POST, .path = "/auth/webauthn/login/verify", .handler = z_server_metrics.wrap("/auth/webauthn/login/verify", z_server_ratelimit.wrap(.{ .capacity = 15, .window_seconds = 60, .by = .ip }, handleWebAuthnLoginVerify).*) }; routes_len += 1;
     }
     if (cfg.metrics.enabled) {
         const m_path = if (cfg.metrics.path.len > 0) cfg.metrics.path else "/metrics";
@@ -1080,6 +1283,156 @@ pub fn handleRefreshEndpoint(app: *App, req: *httpz.Request, res: *httpz.Respons
     res.status = 404;
 }
 
+pub fn handleAuthorizeGet(app: *App, req: *httpz.Request, res: *httpz.Response) anyerror!void {
+    const te = app.token_endpoint orelse {
+        res.status = 404;
+        return;
+    };
+    if (!te.options.auth_code_enabled or app.users == null) {
+        res.status = 404;
+        return;
+    }
+
+    const params = try z_server_token.authorize.parseQueryParams(req);
+    const val = try z_server_token.authorize.validateAuthorizeRequest(
+        res.arena,
+        te.jwt.pool,
+        params,
+        te.options.require_pkce,
+        te.options.allow_plain_pkce,
+    );
+
+    const ok_req = switch (val) {
+        .bad_client_or_redirect => |msg| {
+            res.status = 400;
+            try res.json(.{ .@"error" = "invalid_request", .error_description = msg }, .{});
+            return;
+        },
+        .redirect_error => |re| {
+            const loc = try z_server_token.authorize.buildRedirectLocation(res.arena, re.redirect_uri, "error", re.err_code, re.state);
+            z_server_token.authorize.sendRedirect(res, loc);
+            return;
+        },
+        .ok => |ok| ok,
+    };
+
+    const extracted = extractUserSession(app, req) orelse {
+        return sendUnauthorized(res, "login_required");
+    };
+    const maybe_ctx = try app.users.?.validateSession(extracted.token);
+    if (maybe_ctx == null) {
+        return sendUnauthorized(res, "login_required");
+    }
+    var ctx = maybe_ctx.?;
+    defer ctx.deinit(app.users.?.allocator);
+
+    if (ok_req.client.is_trusted) {
+        const code = try z_server_token.auth_code.issueCode(res.arena, app.io, te.jwt.pool, &te.jwt.primary_key, .{
+            .client_id = ok_req.client.client_id,
+            .user_id = ctx.user_id,
+            .redirect_uri = ok_req.redirect_uri,
+            .scope = ok_req.scope,
+            .code_challenge = ok_req.code_challenge,
+            .code_challenge_method = ok_req.code_challenge_method,
+            .ttl_s = te.options.auth_code_ttl_s,
+        });
+        const loc = try z_server_token.authorize.buildRedirectLocation(res.arena, ok_req.redirect_uri, "code", code, ok_req.state);
+        z_server_token.authorize.sendRedirect(res, loc);
+        return;
+    }
+
+    var csrf_tok: ?[]const u8 = null;
+    if (app.users_cookie.cookie_enabled and app.users_cookie.csrf_enabled) {
+        const tok = try z_server_users.generateCsrfToken(res.arena, app.io, extracted.token, &app.users.?.session_pepper);
+        try setCsrfCookie(app, res, tok, @intCast(app.users.?.session_ttl_s));
+        csrf_tok = tok;
+    }
+
+    res.status = 200;
+    res.content_type = .HTML;
+    res.body = try z_server_token.authorize.renderConsentHtml(
+        res.arena,
+        ok_req.client.name,
+        ok_req.client.client_id,
+        ok_req.redirect_uri,
+        ok_req.scope,
+        ok_req.state,
+        ok_req.code_challenge,
+        ok_req.code_challenge_method,
+        csrf_tok,
+    );
+}
+
+pub fn handleAuthorizePost(app: *App, req: *httpz.Request, res: *httpz.Response) anyerror!void {
+    const te = app.token_endpoint orelse {
+        res.status = 404;
+        return;
+    };
+    if (!te.options.auth_code_enabled or app.users == null) {
+        res.status = 404;
+        return;
+    }
+
+    const extracted = extractUserSession(app, req) orelse {
+        return sendUnauthorized(res, "unauthorized");
+    };
+    const maybe_ctx = try app.users.?.validateSession(extracted.token);
+    if (maybe_ctx == null) {
+        return sendUnauthorized(res, "unauthorized");
+    }
+    var ctx = maybe_ctx.?;
+    defer ctx.deinit(app.users.?.allocator);
+
+    if (extracted.source == .cookie and app.users_cookie.csrf_enabled) {
+        if (!verifyRequestCsrf(app, req, extracted.token)) {
+            return sendCsrfForbidden(res);
+        }
+    }
+
+    const params = try z_server_token.authorize.parseBodyParams(res.arena, req);
+    const val = try z_server_token.authorize.validateAuthorizeRequest(
+        res.arena,
+        te.jwt.pool,
+        params,
+        te.options.require_pkce,
+        te.options.allow_plain_pkce,
+    );
+
+    const ok_req = switch (val) {
+        .bad_client_or_redirect => |msg| {
+            res.status = 400;
+            try res.json(.{ .@"error" = "invalid_request", .error_description = msg }, .{});
+            return;
+        },
+        .redirect_error => |re| {
+            const loc = try z_server_token.authorize.buildRedirectLocation(res.arena, re.redirect_uri, "error", re.err_code, re.state);
+            z_server_token.authorize.sendRedirect(res, loc);
+            return;
+        },
+        .ok => |ok| ok,
+    };
+
+    if (params.decision) |d| {
+        if (std.mem.eql(u8, d, "deny")) {
+            const loc = try z_server_token.authorize.buildRedirectLocation(res.arena, ok_req.redirect_uri, "error", "access_denied", ok_req.state);
+            z_server_token.authorize.sendRedirect(res, loc);
+            return;
+        }
+    }
+
+    const code = try z_server_token.auth_code.issueCode(res.arena, app.io, te.jwt.pool, &te.jwt.primary_key, .{
+        .client_id = ok_req.client.client_id,
+        .user_id = ctx.user_id,
+        .redirect_uri = ok_req.redirect_uri,
+        .scope = ok_req.scope,
+        .code_challenge = ok_req.code_challenge,
+        .code_challenge_method = ok_req.code_challenge_method,
+        .ttl_s = te.options.auth_code_ttl_s,
+    });
+    const loc = try z_server_token.authorize.buildRedirectLocation(res.arena, ok_req.redirect_uri, "code", code, ok_req.state);
+    z_server_token.authorize.sendRedirect(res, loc);
+}
+
 pub fn handleRegister(app: *App, req: *httpz.Request, res: *httpz.Response) anyerror!void {
     if (app.users == null) {
         res.status = 404;
@@ -1126,6 +1479,12 @@ pub fn handleRegister(app: *App, req: *httpz.Request, res: *httpz.Response) anye
         error.EmailAlreadyRegistered => {
             res.status = 409;
             try res.json(.{ .@"error" = "email_already_registered" }, .{});
+            return;
+        },
+        error.ServerBusy => {
+            res.status = 503;
+            res.header("Retry-After", "1");
+            try res.json(.{ .@"error" = "server_busy" }, .{});
             return;
         },
         else => return err,
@@ -1180,21 +1539,583 @@ pub fn handleLogin(app: *App, req: *httpz.Request, res: *httpz.Response) anyerro
             try res.json(.{ .@"error" = "account_disabled" }, .{});
             return;
         },
+        error.AccountLocked => {
+            res.status = 429;
+            res.header("Retry-After", "60");
+            try res.json(.{ .@"error" = "account_locked" }, .{});
+            return;
+        },
+        error.EmailNotVerified => {
+            res.status = 403;
+            try res.json(.{ .@"error" = "email_not_verified" }, .{});
+            return;
+        },
         error.InvalidCredentials => {
             res.status = 401;
             try res.json(.{ .@"error" = "invalid_credentials" }, .{});
+            return;
+        },
+        error.ServerBusy => {
+            res.status = 503;
+            res.header("Retry-After", "1");
+            try res.json(.{ .@"error" = "server_busy" }, .{});
             return;
         },
         else => return err,
     };
     defer session.deinit(app.users.?.allocator);
 
+    // If MFA (TOTP) is enabled for this user, revoke the temporary session and return mfa_required
+    if (try z_server_users.totp.isMfaEnabled(&app.db, session.user_id)) {
+        app.users.?.logout(session.session_id) catch {};
+        const mfa_tok = try z_server_users.totp.createMfaChallenge(
+            res.arena,
+            app.io,
+            &app.db,
+            &app.users.?.session_pepper,
+            session.user_id,
+            z_server_users.impl.getUnixTimestamp(),
+        );
+        res.status = 200;
+        try res.json(.{ .mfa_required = true, .mfa_token = mfa_tok }, .{});
+        return;
+    }
+
+    try emitSessionResponse(app, res, &session);
+}
+
+fn emitSessionResponse(app: *App, res: *httpz.Response, session: *const z_server_users.Session) !void {
+    var csrf_token: ?[]const u8 = null;
+    if (app.users_cookie.cookie_enabled) {
+        try setSessionCookie(app, res, session.session_id, @intCast(app.users.?.session_ttl_s));
+        if (app.users_cookie.csrf_enabled) {
+            const tok = try z_server_users.generateCsrfToken(res.arena, app.io, session.session_id, &app.users.?.session_pepper);
+            try setCsrfCookie(app, res, tok, @intCast(app.users.?.session_ttl_s));
+            csrf_token = tok;
+        }
+    }
+
+    var access_token: ?[]const u8 = null;
+    var refresh_token: ?[]const u8 = null;
+    if (app.users_issue_jwt) {
+        if (app.jwt_auth) |jwt_ptr| {
+            const sub = try std.fmt.allocPrint(res.arena, "user:{d}", .{session.user_id});
+            access_token = try jwt_ptr.issue(res.arena, sub, session.scopes, jwt_ptr.options.ttl_seconds);
+            const rt = try z_server_jwt.createRefreshToken(res.arena, app.io, jwt_ptr.pool, &jwt_ptr.primary_key, sub, session.scopes);
+            refresh_token = try res.arena.dupe(u8, rt.plaintext());
+        }
+    }
+
     res.status = 200;
     try res.json(.{
         .session_id = session.session_id,
         .user_id = session.user_id,
         .expires_at = session.expires_at,
+        .csrf_token = csrf_token,
+        .access_token = access_token,
+        .refresh_token = refresh_token,
     }, .{});
+}
+
+pub fn handleJwks(app: *App, _: *httpz.Request, res: *httpz.Response) anyerror!void {
+    const jwt_ptr = app.jwt_auth orelse {
+        res.status = 404;
+        return;
+    };
+    res.status = 200;
+    res.header("Cache-Control", "public, max-age=300");
+    res.content_type = .JSON;
+    res.body = try jwt_ptr.jwksJson(res.arena);
+}
+
+pub fn handleSessionToJwt(app: *App, req: *httpz.Request, res: *httpz.Response) anyerror!void {
+    const users_ptr = app.users orelse {
+        res.status = 404;
+        return;
+    };
+    const jwt_ptr = app.jwt_auth orelse {
+        res.status = 404;
+        return;
+    };
+    const extracted = extractUserSession(app, req) orelse return sendUnauthorized(res, "unauthorized");
+    if (extracted.source == .cookie and app.users_cookie.csrf_enabled) {
+        if (!verifyRequestCsrf(app, req, extracted.token)) return sendCsrfForbidden(res);
+    }
+    var ctx = (try users_ptr.validateSession(extracted.token)) orelse return sendUnauthorized(res, "unauthorized");
+    defer ctx.deinit(users_ptr.allocator);
+
+    const sub = try std.fmt.allocPrint(res.arena, "user:{d}", .{ctx.user_id});
+    const access_token = try jwt_ptr.issue(res.arena, sub, ctx.scopes, jwt_ptr.options.ttl_seconds);
+    const rt = try z_server_jwt.createRefreshToken(res.arena, app.io, jwt_ptr.pool, &jwt_ptr.primary_key, sub, ctx.scopes);
+
+    res.status = 200;
+    res.header("Cache-Control", "no-store");
+    try res.json(.{
+        .access_token = access_token,
+        .token_type = "Bearer",
+        .expires_in = jwt_ptr.options.ttl_seconds,
+        .refresh_token = try res.arena.dupe(u8, rt.plaintext()),
+        .scope = ctx.scopes,
+    }, .{});
+}
+
+pub fn handleVerifyEmail(app: *App, req: *httpz.Request, res: *httpz.Response) anyerror!void {
+    const users_ptr = app.users orelse {
+        res.status = 404;
+        return;
+    };
+    const Body = struct { token: ?[]const u8 = null };
+    const body = req.body() orelse return res.json(.{ .@"error" = "missing_body" }, .{});
+    const parsed = std.json.parseFromSlice(Body, res.arena, body, .{ .ignore_unknown_fields = true }) catch {
+        res.status = 400;
+        return res.json(.{ .@"error" = "invalid_json" }, .{});
+    };
+    const tok = parsed.value.token orelse {
+        res.status = 400;
+        return res.json(.{ .@"error" = "missing_token" }, .{});
+    };
+    users_ptr.verifyEmailToken(tok) catch {
+        res.status = 400;
+        return res.json(.{ .@"error" = "invalid_token" }, .{});
+    };
+    res.status = 200;
+    try res.json(.{ .verified = true }, .{});
+}
+
+pub fn handleResendVerification(app: *App, req: *httpz.Request, res: *httpz.Response) anyerror!void {
+    const users_ptr = app.users orelse {
+        res.status = 404;
+        return;
+    };
+    const Body = struct { email: ?[]const u8 = null };
+    const body = req.body() orelse {
+        res.status = 400;
+        return res.json(.{ .@"error" = "missing_body" }, .{});
+    };
+    const parsed = std.json.parseFromSlice(Body, res.arena, body, .{ .ignore_unknown_fields = true }) catch {
+        res.status = 400;
+        return res.json(.{ .@"error" = "invalid_json" }, .{});
+    };
+    const email = parsed.value.email orelse {
+        res.status = 400;
+        return res.json(.{ .@"error" = "missing_email" }, .{});
+    };
+    if (try users_ptr.requestAccountToken(email, "verify_email", 86400)) |tok| {
+        users_ptr.allocator.free(tok);
+    }
+    res.status = 200;
+    try res.json(.{ .ok = true }, .{});
+}
+
+pub fn handlePasswordForgot(app: *App, req: *httpz.Request, res: *httpz.Response) anyerror!void {
+    const users_ptr = app.users orelse {
+        res.status = 404;
+        return;
+    };
+    const Body = struct { email: ?[]const u8 = null };
+    const body = req.body() orelse {
+        res.status = 400;
+        return res.json(.{ .@"error" = "missing_body" }, .{});
+    };
+    const parsed = std.json.parseFromSlice(Body, res.arena, body, .{ .ignore_unknown_fields = true }) catch {
+        res.status = 400;
+        return res.json(.{ .@"error" = "invalid_json" }, .{});
+    };
+    const email = parsed.value.email orelse {
+        res.status = 400;
+        return res.json(.{ .@"error" = "missing_email" }, .{});
+    };
+    if (try users_ptr.requestAccountToken(email, "reset_password", 900)) |tok| {
+        users_ptr.allocator.free(tok);
+    }
+    res.status = 200;
+    try res.json(.{ .ok = true }, .{});
+}
+
+pub fn handlePasswordReset(app: *App, req: *httpz.Request, res: *httpz.Response) anyerror!void {
+    const users_ptr = app.users orelse {
+        res.status = 404;
+        return;
+    };
+    const Body = struct { token: ?[]const u8 = null, new_password: ?[]const u8 = null };
+    const body = req.body() orelse {
+        res.status = 400;
+        return res.json(.{ .@"error" = "missing_body" }, .{});
+    };
+    const parsed = std.json.parseFromSlice(Body, res.arena, body, .{ .ignore_unknown_fields = true }) catch {
+        res.status = 400;
+        return res.json(.{ .@"error" = "invalid_json" }, .{});
+    };
+    const tok = parsed.value.token orelse {
+        res.status = 400;
+        return res.json(.{ .@"error" = "missing_token" }, .{});
+    };
+    const npw = parsed.value.new_password orelse {
+        res.status = 400;
+        return res.json(.{ .@"error" = "missing_password" }, .{});
+    };
+    users_ptr.resetPasswordWithToken(tok, npw) catch |err| switch (err) {
+        error.InvalidPassword => {
+            res.status = 400;
+            return res.json(.{ .@"error" = "invalid_password" }, .{});
+        },
+        error.InvalidAccountToken => {
+            res.status = 400;
+            return res.json(.{ .@"error" = "invalid_token" }, .{});
+        },
+        error.ServerBusy => {
+            res.status = 503;
+            res.header("Retry-After", "1");
+            return res.json(.{ .@"error" = "server_busy" }, .{});
+        },
+        else => return err,
+    };
+    res.status = 200;
+    try res.json(.{ .reset = true }, .{});
+}
+
+pub fn handleMfaSetup(app: *App, req: *httpz.Request, res: *httpz.Response) anyerror!void {
+    const users_ptr = app.users orelse {
+        res.status = 404;
+        return;
+    };
+    const extracted = extractUserSession(app, req) orelse return sendUnauthorized(res, "unauthorized");
+    if (extracted.source == .cookie and app.users_cookie.csrf_enabled) {
+        if (!verifyRequestCsrf(app, req, extracted.token)) return sendCsrfForbidden(res);
+    }
+    var ctx = (try users_ptr.validateSession(extracted.token)) orelse return sendUnauthorized(res, "unauthorized");
+    defer ctx.deinit(users_ptr.allocator);
+
+    var setup = try z_server_users.totp.setupTotp(res.arena, app.io, &app.db, &users_ptr.session_pepper, ctx.user_id, ctx.email, app.mfa_issuer);
+    defer setup.deinit(res.arena);
+
+    res.status = 200;
+    try res.json(.{
+        .secret = setup.secret_b32,
+        .otpauth_uri = setup.otpauth_uri,
+        .recovery_codes = setup.recovery_codes,
+    }, .{});
+}
+
+pub fn handleMfaConfirm(app: *App, req: *httpz.Request, res: *httpz.Response) anyerror!void {
+    const users_ptr = app.users orelse {
+        res.status = 404;
+        return;
+    };
+    const extracted = extractUserSession(app, req) orelse return sendUnauthorized(res, "unauthorized");
+    if (extracted.source == .cookie and app.users_cookie.csrf_enabled) {
+        if (!verifyRequestCsrf(app, req, extracted.token)) return sendCsrfForbidden(res);
+    }
+    var ctx = (try users_ptr.validateSession(extracted.token)) orelse return sendUnauthorized(res, "unauthorized");
+    defer ctx.deinit(users_ptr.allocator);
+
+    const Body = struct { code: ?[]const u8 = null };
+    const parsed = std.json.parseFromSlice(Body, res.arena, req.body() orelse "", .{ .ignore_unknown_fields = true }) catch {
+        res.status = 400;
+        return res.json(.{ .@"error" = "invalid_json" }, .{});
+    };
+    const code = parsed.value.code orelse {
+        res.status = 400;
+        return res.json(.{ .@"error" = "missing_code" }, .{});
+    };
+
+    const ok = try z_server_users.totp.confirmAndEnableTotp(res.arena, &app.db, ctx.user_id, code, z_server_users.impl.getUnixTimestamp());
+    if (!ok) {
+        res.status = 400;
+        return res.json(.{ .@"error" = "invalid_code" }, .{});
+    }
+    res.status = 200;
+    try res.json(.{ .mfa_enabled = true }, .{});
+}
+
+pub fn handleMfaVerify(app: *App, req: *httpz.Request, res: *httpz.Response) anyerror!void {
+    const users_ptr = app.users orelse {
+        res.status = 404;
+        return;
+    };
+    const Body = struct { mfa_token: ?[]const u8 = null, code: ?[]const u8 = null };
+    const parsed = std.json.parseFromSlice(Body, res.arena, req.body() orelse "", .{ .ignore_unknown_fields = true }) catch {
+        res.status = 400;
+        return res.json(.{ .@"error" = "invalid_json" }, .{});
+    };
+    const mfa_tok = parsed.value.mfa_token orelse {
+        res.status = 400;
+        return res.json(.{ .@"error" = "missing_mfa_token" }, .{});
+    };
+    const code = parsed.value.code orelse {
+        res.status = 400;
+        return res.json(.{ .@"error" = "missing_code" }, .{});
+    };
+
+    const uid = (try z_server_users.totp.verifyMfaChallenge(
+        res.arena,
+        &app.db,
+        &users_ptr.session_pepper,
+        mfa_tok,
+        code,
+        z_server_users.impl.getUnixTimestamp(),
+    )) orelse {
+        res.status = 401;
+        return res.json(.{ .@"error" = "invalid_mfa_code" }, .{});
+    };
+
+    var sess = try users_ptr.createSessionForUser(uid, users_ptr.default_scopes, z_server_metrics.extractClientIp(req, res.arena), req.header("user-agent"));
+    defer sess.deinit(users_ptr.allocator);
+    try emitSessionResponse(app, res, &sess);
+}
+
+pub fn handleMfaDisable(app: *App, req: *httpz.Request, res: *httpz.Response) anyerror!void {
+    const users_ptr = app.users orelse {
+        res.status = 404;
+        return;
+    };
+    const extracted = extractUserSession(app, req) orelse return sendUnauthorized(res, "unauthorized");
+    if (extracted.source == .cookie and app.users_cookie.csrf_enabled) {
+        if (!verifyRequestCsrf(app, req, extracted.token)) return sendCsrfForbidden(res);
+    }
+    var ctx = (try users_ptr.validateSession(extracted.token)) orelse return sendUnauthorized(res, "unauthorized");
+    defer ctx.deinit(users_ptr.allocator);
+
+    try z_server_users.totp.disableMfa(&app.db, ctx.user_id);
+    res.status = 200;
+    try res.json(.{ .mfa_enabled = false }, .{});
+}
+
+pub fn handleMagicLinkRequest(app: *App, req: *httpz.Request, res: *httpz.Response) anyerror!void {
+    const users_ptr = app.users orelse {
+        res.status = 404;
+        return;
+    };
+    const Body = struct { email: ?[]const u8 = null };
+    const parsed = std.json.parseFromSlice(Body, res.arena, req.body() orelse "", .{ .ignore_unknown_fields = true }) catch {
+        res.status = 400;
+        return res.json(.{ .@"error" = "invalid_json" }, .{});
+    };
+    const email = parsed.value.email orelse {
+        res.status = 400;
+        return res.json(.{ .@"error" = "missing_email" }, .{});
+    };
+    if (try users_ptr.findByEmail(email)) |u_const| {
+        var u = u_const;
+        defer u.deinit(users_ptr.allocator);
+        if (!u.disabled) {
+            const tok = try z_server_users.magic_link.issueMagicToken(
+                users_ptr.allocator,
+                app.io,
+                &app.db,
+                &users_ptr.session_pepper,
+                u.id,
+                600,
+                z_server_users.impl.getUnixTimestamp(),
+            );
+            users_ptr.allocator.free(tok);
+        }
+    }
+    res.status = 200;
+    try res.json(.{ .sent = true }, .{});
+}
+
+pub fn handleMagicLinkVerify(app: *App, req: *httpz.Request, res: *httpz.Response) anyerror!void {
+    const users_ptr = app.users orelse {
+        res.status = 404;
+        return;
+    };
+    const Body = struct { token: ?[]const u8 = null };
+    const parsed = std.json.parseFromSlice(Body, res.arena, req.body() orelse "", .{ .ignore_unknown_fields = true }) catch {
+        res.status = 400;
+        return res.json(.{ .@"error" = "invalid_json" }, .{});
+    };
+    const tok = parsed.value.token orelse {
+        res.status = 400;
+        return res.json(.{ .@"error" = "missing_token" }, .{});
+    };
+    const mu = (try z_server_users.magic_link.consumeMagicToken(
+        res.arena,
+        &app.db,
+        &users_ptr.session_pepper,
+        tok,
+        z_server_users.impl.getUnixTimestamp(),
+    )) orelse {
+        res.status = 401;
+        return res.json(.{ .@"error" = "invalid_token" }, .{});
+    };
+    var sess = try users_ptr.createSessionForUser(mu.user_id, mu.scopes, z_server_metrics.extractClientIp(req, res.arena), req.header("user-agent"));
+    defer sess.deinit(users_ptr.allocator);
+    try emitSessionResponse(app, res, &sess);
+}
+
+pub fn handleWebAuthnRegisterOptions(app: *App, req: *httpz.Request, res: *httpz.Response) anyerror!void {
+    const users_ptr = app.users orelse {
+        res.status = 404;
+        return;
+    };
+    const extracted = extractUserSession(app, req) orelse return sendUnauthorized(res, "unauthorized");
+    if (extracted.source == .cookie and app.users_cookie.csrf_enabled) {
+        if (!verifyRequestCsrf(app, req, extracted.token)) return sendCsrfForbidden(res);
+    }
+    var ctx = (try users_ptr.validateSession(extracted.token)) orelse return sendUnauthorized(res, "unauthorized");
+    defer ctx.deinit(users_ptr.allocator);
+
+    const challenge = try z_server_users.webauthn.createChallenge(
+        res.arena,
+        app.io,
+        &app.db,
+        &users_ptr.session_pepper,
+        ctx.user_id,
+        "register",
+        z_server_users.impl.getUnixTimestamp(),
+    );
+    res.status = 200;
+    try res.json(.{ .challenge = challenge, .rp_id = app.webauthn_rp_id }, .{});
+}
+
+pub fn handleWebAuthnRegisterVerify(app: *App, req: *httpz.Request, res: *httpz.Response) anyerror!void {
+    const users_ptr = app.users orelse {
+        res.status = 404;
+        return;
+    };
+    const extracted = extractUserSession(app, req) orelse return sendUnauthorized(res, "unauthorized");
+    if (extracted.source == .cookie and app.users_cookie.csrf_enabled) {
+        if (!verifyRequestCsrf(app, req, extracted.token)) return sendCsrfForbidden(res);
+    }
+    var ctx = (try users_ptr.validateSession(extracted.token)) orelse return sendUnauthorized(res, "unauthorized");
+    defer ctx.deinit(users_ptr.allocator);
+
+    const Body = struct {
+        challenge: ?[]const u8 = null,
+        credential_id: ?[]const u8 = null,
+        client_data_b64: ?[]const u8 = null,
+        auth_data_b64: ?[]const u8 = null,
+        cose_key_b64: ?[]const u8 = null,
+    };
+    const parsed = std.json.parseFromSlice(Body, res.arena, req.body() orelse "", .{ .ignore_unknown_fields = true }) catch {
+        res.status = 400;
+        return res.json(.{ .@"error" = "invalid_json" }, .{});
+    };
+    const ch = parsed.value.challenge orelse return res.json(.{ .@"error" = "missing_challenge" }, .{});
+    const cid = parsed.value.credential_id orelse return res.json(.{ .@"error" = "missing_credential_id" }, .{});
+    const cd_b64 = parsed.value.client_data_b64 orelse return res.json(.{ .@"error" = "missing_client_data" }, .{});
+    const ad_b64 = parsed.value.auth_data_b64 orelse return res.json(.{ .@"error" = "missing_auth_data" }, .{});
+    const ck_b64 = parsed.value.cose_key_b64 orelse return res.json(.{ .@"error" = "missing_cose_key" }, .{});
+
+    const consumed = (try z_server_users.webauthn.consumeChallenge(&app.db, &users_ptr.session_pepper, ch, "register", z_server_users.impl.getUnixTimestamp())) orelse {
+        res.status = 400;
+        return res.json(.{ .@"error" = "invalid_challenge" }, .{});
+    };
+    if (consumed.user_id == null or consumed.user_id.? != ctx.user_id) {
+        res.status = 400;
+        return res.json(.{ .@"error" = "invalid_challenge" }, .{});
+    }
+
+    _ = z_server_users.webauthn.verifyClientData(res.arena, cd_b64, "webauthn.create", ch, app.webauthn_origin) catch {
+        res.status = 400;
+        return res.json(.{ .@"error" = "invalid_client_data" }, .{});
+    };
+
+    const dec = std.base64.url_safe_no_pad.Decoder;
+    const ad_len = dec.calcSizeForSlice(ad_b64) catch {
+        res.status = 400;
+        return res.json(.{ .@"error" = "invalid_auth_data" }, .{});
+    };
+    const ad = try res.arena.alloc(u8, ad_len);
+    dec.decode(ad, ad_b64) catch {
+        res.status = 400;
+        return res.json(.{ .@"error" = "invalid_auth_data" }, .{});
+    };
+    const sign_count = z_server_users.webauthn.verifyRpIdHashAndFlags(ad, app.webauthn_rp_id, false) catch {
+        res.status = 400;
+        return res.json(.{ .@"error" = "invalid_auth_data" }, .{});
+    };
+
+    const ck_len = dec.calcSizeForSlice(ck_b64) catch {
+        res.status = 400;
+        return res.json(.{ .@"error" = "invalid_cose_key" }, .{});
+    };
+    const ck = try res.arena.alloc(u8, ck_len);
+    dec.decode(ck, ck_b64) catch {
+        res.status = 400;
+        return res.json(.{ .@"error" = "invalid_cose_key" }, .{});
+    };
+    const cose = z_server_users.webauthn.parseCoseKey(ck) catch {
+        res.status = 400;
+        return res.json(.{ .@"error" = "unsupported_cose_key" }, .{});
+    };
+
+    try z_server_users.webauthn.registerCredential(&app.db, ctx.user_id, cid, cose, sign_count, res.arena);
+    res.status = 201;
+    try res.json(.{ .registered = true }, .{});
+}
+
+pub fn handleWebAuthnLoginOptions(app: *App, _: *httpz.Request, res: *httpz.Response) anyerror!void {
+    const users_ptr = app.users orelse {
+        res.status = 404;
+        return;
+    };
+    const challenge = try z_server_users.webauthn.createChallenge(
+        res.arena,
+        app.io,
+        &app.db,
+        &users_ptr.session_pepper,
+        null,
+        "login",
+        z_server_users.impl.getUnixTimestamp(),
+    );
+    res.status = 200;
+    try res.json(.{ .challenge = challenge, .rp_id = app.webauthn_rp_id }, .{});
+}
+
+pub fn handleWebAuthnLoginVerify(app: *App, req: *httpz.Request, res: *httpz.Response) anyerror!void {
+    const users_ptr = app.users orelse {
+        res.status = 404;
+        return;
+    };
+    const Body = struct {
+        challenge: ?[]const u8 = null,
+        credential_id: ?[]const u8 = null,
+        client_data_b64: ?[]const u8 = null,
+        auth_data_b64: ?[]const u8 = null,
+        signature_b64: ?[]const u8 = null,
+    };
+    const parsed = std.json.parseFromSlice(Body, res.arena, req.body() orelse "", .{ .ignore_unknown_fields = true }) catch {
+        res.status = 400;
+        return res.json(.{ .@"error" = "invalid_json" }, .{});
+    };
+    const ch = parsed.value.challenge orelse return res.json(.{ .@"error" = "missing_challenge" }, .{});
+    const cid = parsed.value.credential_id orelse return res.json(.{ .@"error" = "missing_credential_id" }, .{});
+    const cd_b64 = parsed.value.client_data_b64 orelse return res.json(.{ .@"error" = "missing_client_data" }, .{});
+    const ad_b64 = parsed.value.auth_data_b64 orelse return res.json(.{ .@"error" = "missing_auth_data" }, .{});
+    const sig_b64 = parsed.value.signature_b64 orelse return res.json(.{ .@"error" = "missing_signature" }, .{});
+
+    _ = (try z_server_users.webauthn.consumeChallenge(&app.db, &users_ptr.session_pepper, ch, "login", z_server_users.impl.getUnixTimestamp())) orelse {
+        res.status = 401;
+        return res.json(.{ .@"error" = "invalid_challenge" }, .{});
+    };
+
+    const cd_json = z_server_users.webauthn.verifyClientData(res.arena, cd_b64, "webauthn.get", ch, app.webauthn_origin) catch {
+        res.status = 401;
+        return res.json(.{ .@"error" = "invalid_client_data" }, .{});
+    };
+
+    const dec = std.base64.url_safe_no_pad.Decoder;
+    const ad_len = dec.calcSizeForSlice(ad_b64) catch return res.json(.{ .@"error" = "invalid_auth_data" }, .{});
+    const ad = try res.arena.alloc(u8, ad_len);
+    dec.decode(ad, ad_b64) catch return res.json(.{ .@"error" = "invalid_auth_data" }, .{});
+    const new_sc = z_server_users.webauthn.verifyRpIdHashAndFlags(ad, app.webauthn_rp_id, false) catch {
+        res.status = 401;
+        return res.json(.{ .@"error" = "invalid_auth_data" }, .{});
+    };
+
+    const sig_len = dec.calcSizeForSlice(sig_b64) catch return res.json(.{ .@"error" = "invalid_signature" }, .{});
+    const sig = try res.arena.alloc(u8, sig_len);
+    dec.decode(sig, sig_b64) catch return res.json(.{ .@"error" = "invalid_signature" }, .{});
+
+    const verified = (try z_server_users.webauthn.verifyAssertion(res.arena, &app.db, cid, ad, cd_json, sig, new_sc)) orelse {
+        res.status = 401;
+        return res.json(.{ .@"error" = "invalid_assertion" }, .{});
+    };
+    var sess = try users_ptr.createSessionForUser(verified.user_id, verified.scopes, z_server_metrics.extractClientIp(req, res.arena), req.header("user-agent"));
+    defer sess.deinit(users_ptr.allocator);
+    try emitSessionResponse(app, res, &sess);
 }
 
 pub fn handleLogout(app: *App, req: *httpz.Request, res: *httpz.Response) anyerror!void {
@@ -1202,14 +2123,20 @@ pub fn handleLogout(app: *App, req: *httpz.Request, res: *httpz.Response) anyerr
         res.status = 404;
         return;
     }
-    const token = z_server_users.extractBearerToken(req.header("authorization")) orelse {
+    const extracted = extractUserSession(app, req) orelse {
         res.status = 401;
         res.header("WWW-Authenticate", "Bearer realm=\"z-server\", error=\"invalid_token\"");
         try res.json(.{ .@"error" = "missing_token" }, .{});
         return;
     };
 
-    app.users.?.logout(token) catch |err| switch (err) {
+    if (extracted.source == .cookie and app.users_cookie.csrf_enabled) {
+        if (!verifyRequestCsrf(app, req, extracted.token)) {
+            return sendCsrfForbidden(res);
+        }
+    }
+
+    app.users.?.logout(extracted.token) catch |err| switch (err) {
         error.InvalidSession => {
             res.status = 401;
             res.header("WWW-Authenticate", "Bearer realm=\"z-server\", error=\"invalid_token\"");
@@ -1218,6 +2145,13 @@ pub fn handleLogout(app: *App, req: *httpz.Request, res: *httpz.Response) anyerr
         },
         else => return err,
     };
+
+    if (app.users_cookie.cookie_enabled) {
+        try setSessionCookie(app, res, "", 0);
+        if (app.users_cookie.csrf_enabled) {
+            try setCsrfCookie(app, res, "", 0);
+        }
+    }
 
     res.status = 200;
     try res.json(.{ .revoked = true }, .{});
@@ -1228,14 +2162,14 @@ pub fn handleWhoami(app: *App, req: *httpz.Request, res: *httpz.Response) anyerr
         res.status = 404;
         return;
     }
-    const token = z_server_users.extractBearerToken(req.header("authorization")) orelse {
+    const extracted = extractUserSession(app, req) orelse {
         res.status = 401;
         res.header("WWW-Authenticate", "Bearer realm=\"z-server\", error=\"invalid_token\"");
         try res.json(.{ .@"error" = "unauthorized" }, .{});
         return;
     };
 
-    const maybe_ctx = app.users.?.validateSession(token) catch |err| return err;
+    const maybe_ctx = app.users.?.validateSession(extracted.token) catch |err| return err;
     if (maybe_ctx) |session_ctx| {
         var ctx = session_ctx;
         defer ctx.deinit(app.users.?.allocator);
@@ -1249,6 +2183,29 @@ pub fn handleWhoami(app: *App, req: *httpz.Request, res: *httpz.Response) anyerr
         res.status = 401;
         res.header("WWW-Authenticate", "Bearer realm=\"z-server\", error=\"invalid_token\"");
         try res.json(.{ .@"error" = "unauthorized" }, .{});
+    }
+}
+
+pub fn handleCsrf(app: *App, req: *httpz.Request, res: *httpz.Response) anyerror!void {
+    if (app.users == null) {
+        res.status = 404;
+        return;
+    }
+    const extracted = extractUserSession(app, req) orelse {
+        return sendUnauthorized(res, "unauthorized");
+    };
+    const maybe_ctx = try app.users.?.validateSession(extracted.token);
+    if (maybe_ctx) |session_ctx| {
+        var ctx = session_ctx;
+        defer ctx.deinit(app.users.?.allocator);
+        const tok = try z_server_users.generateCsrfToken(res.arena, app.io, extracted.token, &app.users.?.session_pepper);
+        if (app.users_cookie.cookie_enabled and app.users_cookie.csrf_enabled) {
+            try setCsrfCookie(app, res, tok, @intCast(app.users.?.session_ttl_s));
+        }
+        res.status = 200;
+        try res.json(.{ .csrf_token = tok }, .{});
+    } else {
+        return sendUnauthorized(res, "unauthorized");
     }
 }
 
@@ -1344,6 +2301,63 @@ fn extractToken(req: *httpz.Request) ?[]const u8 {
     return null;
 }
 
+fn setSessionCookie(app: *const App, res: *httpz.Response, value: []const u8, max_age: i32) !void {
+    try res.setCookie(app.users_cookie.cookie_name, value, .{
+        .path = app.users_cookie.cookie_path,
+        .domain = app.users_cookie.cookie_domain orelse "",
+        .max_age = max_age,
+        .secure = app.users_cookie.cookie_secure,
+        .http_only = true,
+        .same_site = switch (app.users_cookie.cookie_same_site) {
+            .lax => .lax,
+            .strict => .strict,
+            .none => .none,
+        },
+    });
+}
+
+fn setCsrfCookie(app: *const App, res: *httpz.Response, value: []const u8, max_age: i32) !void {
+    try res.setCookie(app.users_cookie.csrf_cookie_name, value, .{
+        .path = app.users_cookie.cookie_path,
+        .domain = app.users_cookie.cookie_domain orelse "",
+        .max_age = max_age,
+        .secure = app.users_cookie.cookie_secure,
+        .http_only = false,
+        .same_site = switch (app.users_cookie.cookie_same_site) {
+            .lax => .lax,
+            .strict => .strict,
+            .none => .none,
+        },
+    });
+}
+
+fn extractUserSession(app: *const App, req: *httpz.Request) ?z_server_users.ExtractedSession {
+    const cookie_val = if (app.users_cookie.cookie_enabled)
+        req.cookies().get(app.users_cookie.cookie_name)
+    else
+        null;
+    return z_server_users.selectSessionToken(req.header("authorization"), cookie_val);
+}
+
+fn isMutatingMethod(method: httpz.Method) bool {
+    return switch (method) {
+        .POST, .PUT, .PATCH, .DELETE => true,
+        else => false,
+    };
+}
+
+fn verifyRequestCsrf(app: *const App, req: *httpz.Request, session_token: []const u8) bool {
+    const users_ptr = app.users orelse return false;
+    const cookie_val = req.cookies().get(app.users_cookie.csrf_cookie_name) orelse return false;
+    const header_val = req.header(app.users_cookie.csrf_header_name) orelse return false;
+    return z_server_users.verifyCsrfToken(cookie_val, header_val, session_token, &users_ptr.session_pepper);
+}
+
+fn sendCsrfForbidden(res: *httpz.Response) !void {
+    res.status = 403;
+    try res.json(.{ .@"error" = "csrf_invalid" }, .{});
+}
+
 fn sendUnauthorized(res: *httpz.Response, msg: []const u8) !void {
     res.status = 401;
     res.header("WWW-Authenticate", "Bearer realm=\"z-server\"");
@@ -1369,15 +2383,25 @@ pub fn wrapAuth(comptime required_scope: []const u8, comptime target: fn (*App, 
                 }
             }
 
-            const token = extractToken(req) orelse {
+            var from_cookie = false;
+            const token = extractToken(req) orelse blk: {
+                if (app_ptr.users != null and app_ptr.users_cookie.cookie_enabled) {
+                    if (req.cookies().get(app_ptr.users_cookie.cookie_name)) |cval| {
+                        const trimmed = std.mem.trim(u8, cval, " \t\r\n");
+                        if (trimmed.len > 0) {
+                            from_cookie = true;
+                            break :blk trimmed;
+                        }
+                    }
+                }
                 if (app_ptr.auth != null) {
                     _ = z_server_auth.metrics.missing.fetchAdd(1, .monotonic);
                 }
                 return sendUnauthorized(res, "missing or invalid authorization header");
             };
 
-            const is_api_key = std.mem.startsWith(u8, token, "zs_live_") or std.mem.startsWith(u8, token, "zs_test_");
-            const is_session = std.mem.startsWith(u8, token, "zs_sess_");
+            const is_api_key = !from_cookie and (std.mem.startsWith(u8, token, "zs_live_") or std.mem.startsWith(u8, token, "zs_test_"));
+            const is_session = from_cookie or std.mem.startsWith(u8, token, "zs_sess_");
 
             if (is_api_key) {
                 const auth_ptr = app_ptr.auth orelse return sendUnauthorized(res, "unauthorized");
@@ -1403,6 +2427,12 @@ pub fn wrapAuth(comptime required_scope: []const u8, comptime target: fn (*App, 
 
                 var ctx = (try users_ptr.validateSession(token)) orelse return sendUnauthorized(res, "unauthorized");
                 ctx.deinit(users_ptr.allocator);
+
+                if (from_cookie and app_ptr.users_cookie.csrf_enabled and isMutatingMethod(req.method)) {
+                    if (!verifyRequestCsrf(app_ptr, req, token)) {
+                        return sendCsrfForbidden(res);
+                    }
+                }
             } else {
                 const jwt_ptr = app_ptr.jwt_auth orelse return sendUnauthorized(res, "unauthorized");
 

@@ -306,3 +306,50 @@ test "config sqlite.synchronous=FULL results in PRAGMA=2" {
     try std.testing.expectEqual(@as(u8, 2), snap.first);
     try std.testing.expectEqual(false, snap.all_normal);
 }
+
+test "config users cookie_same_site=none requires cookie_secure=true" {
+    const a = std.testing.allocator;
+    _ = c.setenv("Z_SERVER_SESSION_PEPPER", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", 1);
+
+    const json_text =
+        \\{
+        \\  "$schema_version": 2,
+        \\  "auth": { "enabled": false },
+        \\  "users": {
+        \\    "enabled": true,
+        \\    "cookie_secure": false,
+        \\    "cookie_same_site": "none"
+        \\  }
+        \\}
+    ;
+    const tmp_cfg = "/tmp/test_cookie_samesite_none.json";
+    try writeFile(tmp_cfg, json_text);
+    defer deleteFile(tmp_cfg);
+
+    var cfg = try config.load(a, tmp_cfg);
+    defer cfg.deinit();
+    try std.testing.expectError(error.SameSiteNoneRequiresSecure, cfg.validate());
+}
+
+test "config users rejects invalid cookie_same_site" {
+    const a = std.testing.allocator;
+    _ = c.setenv("Z_SERVER_SESSION_PEPPER", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", 1);
+
+    const json_text =
+        \\{
+        \\  "$schema_version": 2,
+        \\  "auth": { "enabled": false },
+        \\  "users": {
+        \\    "enabled": true,
+        \\    "cookie_same_site": "invalid"
+        \\  }
+        \\}
+    ;
+    const tmp_cfg = "/tmp/test_cookie_samesite_bad.json";
+    try writeFile(tmp_cfg, json_text);
+    defer deleteFile(tmp_cfg);
+
+    var cfg = try config.load(a, tmp_cfg);
+    defer cfg.deinit();
+    try std.testing.expectError(error.InvalidCookieSameSite, cfg.validate());
+}

@@ -76,6 +76,7 @@ pub const Limiter = struct {
     mutex: std.Io.Mutex,
     map: std.AutoHashMap(MemKey, BucketEntry),
     last_cleanup: i64,
+    trusted_proxies: []const []const u8 = &.{},
 
     pub const MemKey = struct {
         policy_hash: u64,
@@ -307,16 +308,93 @@ pub fn extractClientIp(req: *httpz.Request, arena: std.mem.Allocator) []const u8
     }
 }
 
+pub fn extractClientIpTrusted(
+    req: *httpz.Request,
+    arena: std.mem.Allocator,
+    trusted_proxies: []const []const u8,
+) []const u8 {
+    const peer_ip = formatAddress(req.address, arena);
+    if (trusted_proxies.len > 0 and isIpInList(req.address, trusted_proxies)) {
+        if (req.header("x-forwarded-for")) |xff| {
+            var it = std.mem.splitScalar(u8, xff, ',');
+            if (it.next()) |first| {
+                const trimmed = std.mem.trim(u8, first, " \t\r\n");
+                if (trimmed.len > 0) {
+                    if (std.mem.lastIndexOfScalar(u8, trimmed, ':')) |colon| {
+                        if (std.mem.indexOfScalar(u8, trimmed, ':') == colon) {
+                            return trimmed[0..colon];
+                        }
+                    }
+                    return trimmed;
+                }
+            }
+        }
+    }
+    return peer_ip;
+}
+
+fn formatAddress(addr: std.Io.net.IpAddress, arena: std.mem.Allocator) []const u8 {
+    switch (addr) {
+        .ip4 => |ip4| {
+            return std.fmt.allocPrint(arena, "{d}.{d}.{d}.{d}", .{
+                ip4.bytes[0], ip4.bytes[1], ip4.bytes[2], ip4.bytes[3],
+            }) catch "127.0.0.1";
+        },
+        .ip6 => |ip6| {
+            var buf: [64]u8 = undefined;
+            const str = std.fmt.bufPrint(&buf, "{}", .{ip6}) catch return "::1";
+            return arena.dupe(u8, str) catch "::1";
+        },
+    }
+}
+
+fn isIpInList(addr: std.Io.net.IpAddress, cidrs: []const []const u8) bool {
+    const peer_ip4: ?u32 = switch (addr) {
+        .ip4 => |ip4| std.mem.readInt(u32, &ip4.bytes, .big),
+        .ip6 => null,
+    };
+    for (cidrs) |entry| {
+        const trimmed = std.mem.trim(u8, entry, " \t\r\n");
+        if (trimmed.len == 0) continue;
+        if (std.mem.indexOfScalar(u8, trimmed, '/')) |slash| {
+            const p4 = peer_ip4 orelse continue;
+            const net_parsed = std.Io.net.IpAddress.parse(trimmed[0..slash], 0) catch continue;
+            const net_ip4: u32 = switch (net_parsed) {
+                .ip4 => |ip4| std.mem.readInt(u32, &ip4.bytes, .big),
+                .ip6 => continue,
+            };
+            const prefix = std.fmt.parseInt(u6, trimmed[slash + 1 ..], 10) catch continue;
+            if (prefix > 32) continue;
+            const mask: u32 = if (prefix == 0) 0 else (~@as(u32, 0)) << @as(u5, @intCast(32 - prefix));
+            if ((p4 & mask) == (net_ip4 & mask)) return true;
+        } else {
+            const parsed = std.Io.net.IpAddress.parse(trimmed, 0) catch continue;
+            switch (addr) {
+                .ip4 => |a4| switch (parsed) {
+                    .ip4 => |b4| if (std.mem.eql(u8, &a4.bytes, &b4.bytes)) return true,
+                    .ip6 => {},
+                },
+                .ip6 => |a6| switch (parsed) {
+                    .ip6 => |b6| if (std.mem.eql(u8, &a6.bytes, &b6.bytes)) return true,
+                    .ip4 => {},
+                },
+            }
+        }
+    }
+    return false;
+}
+
 // Global default limiter for wrap() when no custom limiter is passed
 var g_limiter: ?Limiter = null;
 var g_limiter_mutex: std.Io.Mutex = .init;
 
 pub fn getDefaultLimiter(allocator: std.mem.Allocator, io: ?std.Io) *Limiter {
+    _ = allocator;
     if (g_limiter == null) {
         if (io) |i| g_limiter_mutex.lockUncancelable(i);
         defer if (io) |i| g_limiter_mutex.unlock(i);
         if (g_limiter == null) {
-            g_limiter = Limiter.init(allocator, io, null);
+            g_limiter = Limiter.init(std.heap.page_allocator, io, null);
         }
     }
     return &g_limiter.?;
@@ -328,8 +406,12 @@ pub fn setDefaultLimiter(limiter: Limiter) void {
 }
 
 pub fn extractKey(policy: Policy, req: *httpz.Request, res: *httpz.Response) !?[]const u8 {
+    return extractKeyTrusted(policy, req, res, &.{});
+}
+
+pub fn extractKeyTrusted(policy: Policy, req: *httpz.Request, res: *httpz.Response, trusted_proxies: []const []const u8) !?[]const u8 {
     switch (policy.by) {
-        .ip => return extractClientIp(req, res.arena),
+        .ip => return extractClientIpTrusted(req, res.arena, trusted_proxies),
         .global => return "global",
         .header => |hdr_name| {
             if (req.header(hdr_name)) |val| {
@@ -379,7 +461,7 @@ pub fn applyRateLimit(
     req: *httpz.Request,
     res: *httpz.Response,
 ) !bool {
-    const key = (try extractKey(policy, req, res)) orelse return false;
+    const key = (try extractKeyTrusted(policy, req, res, limiter.trusted_proxies)) orelse return false;
     const decision = try limiter.check(policy, key);
 
     const limit_str = try std.fmt.allocPrint(res.arena, "{d}", .{decision.limit});

@@ -391,3 +391,70 @@ test "10. refresh token create + validate + revoke" {
     const after_revoke = try z_server_jwt.validateRefreshToken(arena.allocator(), &env.pool, &env.auth.primary_key, refresh_res.plaintext());
     try std.testing.expect(after_revoke == null);
 }
+
+test "jwt: asymmetric EdDSA and ES256 issue, validate, JWKS, and algorithm confusion rejection" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var n: u64 = undefined;
+    io.random(std.mem.asBytes(&n));
+    const db_path = try std.fmt.allocPrint(allocator, "/tmp/test_jwt_asym_{d}.db", .{n});
+    defer allocator.free(db_path);
+    defer cleanupDbFiles(io, db_path);
+
+    const c_path = try allocator.dupeSentinel(u8, db_path, 0);
+    defer allocator.free(c_path);
+    var pool = try z_server_db.Pool.init(allocator, io, .{ .path = c_path, .pool_size = 2 });
+    defer pool.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const secret_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    // 1. EdDSA
+    var ed_auth = try z_server_jwt.Authenticator.init(allocator, io, &pool, .{
+        .secret = secret_hex,
+        .algorithm = .EdDSA,
+        .kid = "ed-key-1",
+    });
+    defer ed_auth.deinit();
+
+    const ed_tok = try ed_auth.issue(allocator, "user:10", "items:read", 300);
+    defer allocator.free(ed_tok);
+
+    const ed_claims = (try ed_auth.validate(ed_tok, arena.allocator())).?;
+    try std.testing.expectEqualStrings("user:10", ed_claims.sub);
+
+    const ed_jwks = try ed_auth.jwksJson(arena.allocator());
+    try std.testing.expect(std.mem.indexOf(u8, ed_jwks, "\"kty\":\"OKP\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ed_jwks, "\"crv\":\"Ed25519\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ed_jwks, "\"kid\":\"ed-key-1\"") != null);
+
+    // 2. ES256
+    var es_auth = try z_server_jwt.Authenticator.init(allocator, io, &pool, .{
+        .secret = secret_hex,
+        .algorithm = .ES256,
+        .kid = "es-key-1",
+    });
+    defer es_auth.deinit();
+
+    const es_tok = try es_auth.issue(allocator, "user:20", "items:write", 300);
+    defer allocator.free(es_tok);
+
+    const es_claims = (try es_auth.validate(es_tok, arena.allocator())).?;
+    try std.testing.expectEqualStrings("user:20", es_claims.sub);
+
+    const es_jwks = try es_auth.jwksJson(arena.allocator());
+    try std.testing.expect(std.mem.indexOf(u8, es_jwks, "\"kty\":\"EC\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, es_jwks, "\"crv\":\"P-256\"") != null);
+
+    // 3. Algorithm confusion protection: HS256 token rejected by EdDSA/ES256, ES256 rejected by EdDSA
+    var hs_auth = try z_server_jwt.Authenticator.init(allocator, io, &pool, .{ .secret = secret_hex });
+    defer hs_auth.deinit();
+    const hs_tok = try hs_auth.issue(allocator, "user:30", "*", 300);
+    defer allocator.free(hs_tok);
+
+    try std.testing.expect((try ed_auth.validate(hs_tok, arena.allocator())) == null);
+    try std.testing.expect((try ed_auth.validate(es_tok, arena.allocator())) == null);
+    try std.testing.expect((try hs_auth.validate(ed_tok, arena.allocator())) == null);
+}

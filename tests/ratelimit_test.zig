@@ -443,3 +443,18 @@ test "15. AuthContext: api_key and jwt_sub extraction" {
 
     _ = a;
 }
+
+test "16. extractClientIpTrusted ignores spoofed XFF when trusted_proxies is empty" {
+    var ht = httpz.testing.init(.{});
+    defer ht.deinit();
+    ht.req.address = .{ .ip4 = .{ .bytes = .{ 198, 51, 100, 7 }, .port = 12345 } };
+    ht.header("x-forwarded-for", "1.2.3.4");
+
+    // Empty trusted_proxies -> must ignore XFF and return socket IP
+    const ip_untrusted = z_server_ratelimit.impl.extractClientIpTrusted(ht.req, ht.res.arena, &.{});
+    try std.testing.expectEqualStrings("198.51.100.7", ip_untrusted);
+
+    // Matching trusted_proxies -> honors XFF
+    const ip_trusted = z_server_ratelimit.impl.extractClientIpTrusted(ht.req, ht.res.arena, &.{"198.51.100.0/24"});
+    try std.testing.expectEqualStrings("1.2.3.4", ip_trusted);
+}

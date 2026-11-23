@@ -4,6 +4,9 @@ const z_server_auth = @import("z_server_auth");
 const z_server_jwt = @import("z_server_jwt");
 const z_server_cache = @import("z_server_cache");
 const ratelimit = @import("ratelimit.zig");
+const pkce = @import("pkce.zig");
+const auth_code = @import("auth_code.zig");
+const authorize = @import("authorize.zig");
 
 pub const Options = struct {
     endpoint_path: []const u8 = "/auth/token",
@@ -13,12 +16,21 @@ pub const Options = struct {
     rate_limit_key_per_min: u32 = 60,
     ttl_seconds: u32 = 900,
     cache: ?*z_server_cache.Cache = null,
+    auth_code_enabled: bool = false,
+    auth_code_ttl_s: u32 = 120,
+    require_pkce: bool = true,
+    allow_plain_pkce: bool = false,
 };
 
 pub const TokenRequest = struct {
     grant_type: ?[]const u8 = null,
     scope: ?[]const u8 = null,
     api_key: ?[]const u8 = null,
+    code: ?[]const u8 = null,
+    redirect_uri: ?[]const u8 = null,
+    client_id: ?[]const u8 = null,
+    client_secret: ?[]const u8 = null,
+    code_verifier: ?[]const u8 = null,
 };
 
 pub const RefreshRequest = struct {
@@ -56,6 +68,9 @@ pub const TokenEndpoint = struct {
         jwt: *z_server_jwt.Authenticator,
         options: Options,
     ) !TokenEndpoint {
+        if (options.auth_code_enabled) {
+            try auth_code.initSchema(jwt.pool);
+        }
         return TokenEndpoint{
             .allocator = allocator,
             .io = io,
@@ -86,19 +101,28 @@ pub const TokenEndpoint = struct {
             return;
         }
 
-        // 2. Parse body JSON if present
+        // 2. Parse body (JSON or application/x-www-form-urlencoded)
         var token_req: TokenRequest = .{};
         if (req.body()) |raw_body| {
             const trimmed = std.mem.trim(u8, raw_body, " \t\r\n");
             if (trimmed.len > 0) {
-                const parsed = std.json.parseFromSlice(TokenRequest, res.arena, trimmed, .{
-                    .ignore_unknown_fields = true,
-                }) catch {
+                token_req = parseTokenBody(res.arena, req.header("content-type"), trimmed) catch {
                     res.status = 400;
                     try res.json(.{ .@"error" = "invalid_request" }, .{});
                     return;
                 };
-                token_req = parsed.value;
+            }
+        }
+
+        // Dispatch grant_type=authorization_code before API key extraction
+        if (token_req.grant_type) |gt| {
+            if (std.mem.eql(u8, gt, "authorization_code")) {
+                if (!self.options.auth_code_enabled) {
+                    res.status = 400;
+                    try res.json(.{ .@"error" = "unsupported_grant_type" }, .{});
+                    return;
+                }
+                return self.handleAuthorizationCode(req, res, token_req);
             }
         }
 
@@ -216,6 +240,112 @@ pub const TokenEndpoint = struct {
             .scope = granted_scopes,
         };
         try res.json(response, .{});
+    }
+
+    fn handleAuthorizationCode(
+        self: *TokenEndpoint,
+        req: *httpz.Request,
+        res: *httpz.Response,
+        token_req: TokenRequest,
+    ) !void {
+        const code = token_req.code orelse {
+            res.status = 400;
+            try res.json(.{ .@"error" = "invalid_request" }, .{});
+            return;
+        };
+        const redirect_uri = token_req.redirect_uri orelse {
+            res.status = 400;
+            try res.json(.{ .@"error" = "invalid_request" }, .{});
+            return;
+        };
+
+        var client_id = token_req.client_id;
+        var client_secret = token_req.client_secret;
+        if (extractBasicCredentials(res.arena, req.header("authorization"))) |basic| {
+            if (client_id == null) client_id = basic.id;
+            if (client_secret == null) client_secret = basic.secret;
+        }
+
+        const cid = client_id orelse {
+            res.status = 400;
+            try res.json(.{ .@"error" = "invalid_request" }, .{});
+            return;
+        };
+
+        const client = (try auth_code.findClient(res.arena, self.jwt.pool, cid)) orelse {
+            res.status = 401;
+            try res.json(.{ .@"error" = "invalid_client" }, .{});
+            return;
+        };
+        if (client.disabled) {
+            res.status = 401;
+            try res.json(.{ .@"error" = "invalid_client" }, .{});
+            return;
+        }
+        if (!client.is_public) {
+            const sec = client_secret orelse {
+                res.status = 401;
+                try res.json(.{ .@"error" = "invalid_client" }, .{});
+                return;
+            };
+            if (!client.verifySecret(sec, &self.jwt.primary_key)) {
+                res.status = 401;
+                try res.json(.{ .@"error" = "invalid_client" }, .{});
+                return;
+            }
+        }
+
+        const consumed = try auth_code.consumeCode(res.arena, self.jwt.pool, &self.jwt.primary_key, code);
+        const claims = switch (consumed) {
+            .valid => |c| c,
+            .not_found, .reused, .expired => {
+                res.status = 400;
+                try res.json(.{ .@"error" = "invalid_grant" }, .{});
+                return;
+            },
+        };
+
+        if (!std.mem.eql(u8, claims.client_id, cid) or !std.mem.eql(u8, claims.redirect_uri, redirect_uri)) {
+            res.status = 400;
+            try res.json(.{ .@"error" = "invalid_grant" }, .{});
+            return;
+        }
+
+        if (self.options.require_pkce or claims.code_challenge.len > 0) {
+            const verifier = token_req.code_verifier orelse {
+                res.status = 400;
+                try res.json(.{ .@"error" = "invalid_request" }, .{});
+                return;
+            };
+            if (!pkce.verify(claims.code_challenge_method, verifier, claims.code_challenge, self.options.allow_plain_pkce)) {
+                res.status = 400;
+                try res.json(.{ .@"error" = "invalid_grant" }, .{});
+                return;
+            }
+        }
+
+        const sub = try std.fmt.allocPrint(res.arena, "user:{d}", .{claims.user_id});
+        const access_token = try self.jwt.issue(res.arena, sub, claims.scope, self.options.ttl_seconds);
+        const refresh_res = try z_server_jwt.createRefreshToken(
+            res.arena,
+            self.io,
+            self.jwt.pool,
+            &self.jwt.primary_key,
+            sub,
+            claims.scope,
+        );
+
+        res.status = 200;
+        res.header("Cache-Control", "no-store");
+        res.header("Pragma", "no-cache");
+        res.content_type = .JSON;
+        try res.json(TokenResponse{
+            .access_token = access_token,
+            .token_type = "Bearer",
+            .expires_in = self.options.ttl_seconds,
+            .refresh_token = try res.arena.dupe(u8, refresh_res.plaintext()),
+            .scope = claims.scope,
+        }, .{});
     }
 
     pub fn handleRefresh(self: *TokenEndpoint, req: *httpz.Request, res: *httpz.Response) !void {
@@ -337,6 +467,59 @@ pub const TokenEndpoint = struct {
         try res.json(response, .{});
     }
 };
+
+fn parseTokenBody(arena: std.mem.Allocator, content_type: ?[]const u8, trimmed: []const u8) !TokenRequest {
+    const is_form = if (content_type) |ct| blk: {
+        var it = std.mem.splitScalar(u8, ct, ';');
+        const media = std.mem.trim(u8, it.next() orelse "", " \t");
+        break :blk std.ascii.eqlIgnoreCase(media, "application/x-www-form-urlencoded");
+    } else trimmed[0] != '{';
+
+    if (!is_form) {
+        const parsed = try std.json.parseFromSlice(TokenRequest, arena, trimmed, .{
+            .ignore_unknown_fields = true,
+        });
+        return parsed.value;
+    }
+
+    var out: TokenRequest = .{};
+    var it = std.mem.splitScalar(u8, trimmed, '&');
+    while (it.next()) |pair| {
+        if (pair.len == 0) continue;
+        const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
+        const k = try authorize.urlDecodeAlloc(arena, pair[0..eq]);
+        const v = try authorize.urlDecodeAlloc(arena, pair[eq + 1 ..]);
+        if (std.mem.eql(u8, k, "grant_type")) out.grant_type = v
+        else if (std.mem.eql(u8, k, "scope")) out.scope = v
+        else if (std.mem.eql(u8, k, "api_key")) out.api_key = v
+        else if (std.mem.eql(u8, k, "code")) out.code = v
+        else if (std.mem.eql(u8, k, "redirect_uri")) out.redirect_uri = v
+        else if (std.mem.eql(u8, k, "client_id")) out.client_id = v
+        else if (std.mem.eql(u8, k, "client_secret")) out.client_secret = v
+        else if (std.mem.eql(u8, k, "code_verifier")) out.code_verifier = v;
+    }
+    return out;
+}
+
+const BasicCreds = struct {
+    id: []const u8,
+    secret: []const u8,
+};
+
+fn extractBasicCredentials(arena: std.mem.Allocator, auth_header: ?[]const u8) ?BasicCreds {
+    const hdr = auth_header orelse return null;
+    if (hdr.len < 6 or !std.ascii.startsWithIgnoreCase(hdr, "Basic ")) return null;
+    const b64 = std.mem.trim(u8, hdr[6..], " \t\r\n");
+    if (b64.len == 0) return null;
+    const dec_len = std.base64.standard.Decoder.calcSizeForSlice(b64) catch return null;
+    const dec = arena.alloc(u8, dec_len) catch return null;
+    std.base64.standard.Decoder.decode(dec, b64) catch return null;
+    const colon = std.mem.indexOfScalar(u8, dec, ':') orelse return null;
+    return .{
+        .id = dec[0..colon],
+        .secret = dec[colon + 1 ..],
+    };
+}
 
 pub fn extractClientIp(req: *httpz.Request, arena: std.mem.Allocator) []const u8 {
     if (req.header("x-forwarded-for")) |xff| {

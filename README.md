@@ -250,8 +250,11 @@ TCP Socket
 
 - [docs/embedding.md](docs/embedding.md) — Using z_server modules as libraries
 - [docs/auth.md](docs/auth.md) — API Key authentication and management
-- [docs/users.md](docs/users.md) — Human user authentication (Argon2id + sessions)
-- [docs/jwt.md](docs/jwt.md) — JWT authentication and token verification
+- [docs/users.md](docs/users.md) — Human user authentication (Argon2id, sessions, cookies + CSRF, lockout)
+- [docs/mfa.md](docs/mfa.md) — Two-factor authentication (TOTP RFC 6238 + recovery codes)
+- [docs/passwordless.md](docs/passwordless.md) — Passkeys (WebAuthn FIDO2) & Magic Links
+- [docs/oidc.md](docs/oidc.md) — OpenID Connect (OIDC) & Social Login
+- [docs/jwt.md](docs/jwt.md) — JWT authentication (HS256, EdDSA, ES256, JWKS)
 - [docs/oauth.md](docs/oauth.md) — OAuth 2.0 Client Credentials flow
 - [docs/ratelimit.md](docs/ratelimit.md) — Token bucket rate limiting
 - [docs/metrics.md](docs/metrics.md) — Prometheus metrics specification

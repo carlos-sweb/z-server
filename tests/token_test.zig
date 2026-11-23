@@ -765,3 +765,168 @@ test "19. refresh rotates token when configured" {
     try env.endpoint.handleRefresh(ht3.req, ht3.res);
     try ht3.expectStatus(200);
 }
+
+test "pkce: RFC 7636 Appendix B S256 vector and validation" {
+    const pkce = z_server_token.pkce;
+    // RFC 7636 Appendix B test vector
+    const verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    const expected_challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+
+    var computed: [pkce.S256_CHALLENGE_LEN]u8 = undefined;
+    pkce.computeS256Challenge(verifier, &computed);
+    try std.testing.expectEqualStrings(expected_challenge, &computed);
+
+    try std.testing.expect(pkce.verify("S256", verifier, expected_challenge, false));
+    try std.testing.expect(!pkce.verify("plain", verifier, verifier, false));
+    try std.testing.expect(!pkce.verify("S256", "too_short", expected_challenge, false));
+    try std.testing.expect(!pkce.verify("S256", verifier, "wrong_challenge_length", false));
+    try std.testing.expect(!pkce.verify("S256", "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjX!", expected_challenge, false));
+}
+
+test "authorization_code + PKCE full flow, replay protection, and negative checks" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var n: u64 = undefined;
+    io.random(std.mem.asBytes(&n));
+    const db_path = try std.fmt.allocPrint(allocator, "/tmp/test_auth_code_{d}.db", .{n});
+    defer allocator.free(db_path);
+    defer cleanupDbFiles(io, db_path);
+
+    const env = try setupTestEnv(allocator, io, db_path, null);
+    defer env.deinit(allocator);
+
+    // Enable auth_code on endpoint & initialize schema
+    env.endpoint.options.auth_code_enabled = true;
+    env.endpoint.options.require_pkce = true;
+    env.endpoint.options.allow_plain_pkce = false;
+    try z_server_token.auth_code.initSchema(&env.pool);
+
+    const redirect_uri = "https://app.example.com/callback";
+    const created = try z_server_token.auth_code.createClient(allocator, io, &env.pool, &env.jwt.primary_key, .{
+        .name = "Test SPA",
+        .redirect_uris = &.{redirect_uri},
+        .allowed_scopes = "items:read items:write",
+        .is_public = true,
+        .is_trusted = false,
+    });
+    defer allocator.free(created.client_id);
+
+    const verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    var challenge: [z_server_token.pkce.S256_CHALLENGE_LEN]u8 = undefined;
+    z_server_token.pkce.computeS256Challenge(verifier, &challenge);
+
+    // 1. validateAuthorizeRequest rejects unregistered redirect_uri without redirecting
+    var arena_inst = std.heap.ArenaAllocator.init(allocator);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+
+    const bad_redir = try z_server_token.authorize.validateAuthorizeRequest(arena, &env.pool, .{
+        .response_type = "code",
+        .client_id = created.client_id,
+        .redirect_uri = "https://evil.example.com/steal",
+        .code_challenge = &challenge,
+        .code_challenge_method = "S256",
+    }, true, false);
+    try std.testing.expect(bad_redir == .bad_client_or_redirect);
+
+    // 2. validateAuthorizeRequest rejects plain PKCE when allow_plain_pkce=false
+    const bad_plain = try z_server_token.authorize.validateAuthorizeRequest(arena, &env.pool, .{
+        .response_type = "code",
+        .client_id = created.client_id,
+        .redirect_uri = redirect_uri,
+        .code_challenge = verifier,
+        .code_challenge_method = "plain",
+    }, true, false);
+    try std.testing.expect(bad_plain == .redirect_error);
+    try std.testing.expectEqualStrings("invalid_request", bad_plain.redirect_error.err_code);
+
+    // 3. Issue authorization code
+    const code = try z_server_token.auth_code.issueCode(allocator, io, &env.pool, &env.jwt.primary_key, .{
+        .client_id = created.client_id,
+        .user_id = 42,
+        .redirect_uri = redirect_uri,
+        .scope = "items:read",
+        .code_challenge = &challenge,
+        .code_challenge_method = "S256",
+        .ttl_s = 120,
+    });
+    defer allocator.free(code);
+
+    // 4. Exchange with wrong code_verifier -> 400 invalid_grant (and consumes code)
+    {
+        var ht = httpz.testing.init(.{});
+        defer ht.deinit();
+        ht.url("/auth/token");
+        ht.req.method = .POST;
+        ht.header("content-type", "application/x-www-form-urlencoded");
+        const body = try std.fmt.allocPrint(
+            allocator,
+            "grant_type=authorization_code&code={s}&redirect_uri={s}&client_id={s}&code_verifier=wrong_verifier_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            .{ code, redirect_uri, created.client_id },
+        );
+        defer allocator.free(body);
+        ht.body(body);
+
+        try env.endpoint.handle(ht.req, ht.res);
+        try ht.expectStatus(400);
+        try ht.expectJson(.{ .@"error" = "invalid_grant" });
+    }
+
+    // 5. Issue fresh code and exchange with valid verifier via x-www-form-urlencoded -> 200
+    const code2 = try z_server_token.auth_code.issueCode(allocator, io, &env.pool, &env.jwt.primary_key, .{
+        .client_id = created.client_id,
+        .user_id = 42,
+        .redirect_uri = redirect_uri,
+        .scope = "items:read",
+        .code_challenge = &challenge,
+        .code_challenge_method = "S256",
+        .ttl_s = 120,
+    });
+    defer allocator.free(code2);
+
+    {
+        var ht = httpz.testing.init(.{});
+        defer ht.deinit();
+        ht.url("/auth/token");
+        ht.req.method = .POST;
+        ht.header("content-type", "application/x-www-form-urlencoded");
+        const body = try std.fmt.allocPrint(
+            allocator,
+            "grant_type=authorization_code&code={s}&redirect_uri={s}&client_id={s}&code_verifier={s}",
+            .{ code2, redirect_uri, created.client_id, verifier },
+        );
+        defer allocator.free(body);
+        ht.body(body);
+
+        try env.endpoint.handle(ht.req, ht.res);
+        try ht.expectStatus(200);
+        const res_json = try ht.getJson();
+        const at = res_json.object.get("access_token").?.string;
+        const rt = res_json.object.get("refresh_token").?.string;
+        try std.testing.expect(at.len > 0);
+        try std.testing.expectEqual(@as(usize, 43), rt.len);
+        try std.testing.expectEqualStrings("items:read", res_json.object.get("scope").?.string);
+
+        const claims = (try env.jwt.validate(at, arena)).?;
+        try std.testing.expectEqualStrings("user:42", claims.sub);
+    }
+
+    // 6. Replay of code2 -> 400 invalid_grant
+    {
+        var ht = httpz.testing.init(.{});
+        defer ht.deinit();
+        ht.url("/auth/token");
+        ht.req.method = .POST;
+        ht.json(.{
+            .grant_type = "authorization_code",
+            .code = code2,
+            .redirect_uri = redirect_uri,
+            .client_id = created.client_id,
+            .code_verifier = verifier,
+        });
+
+        try env.endpoint.handle(ht.req, ht.res);
+        try ht.expectStatus(400);
+        try ht.expectJson(.{ .@"error" = "invalid_grant" });
+    }
+}

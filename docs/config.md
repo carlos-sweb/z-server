@@ -60,13 +60,21 @@ The JSON configuration format has the following top-level structure:
     "enabled": false,
     "ttl_seconds": 900,
     "require_https": true,
-    "denylist_cache_ttl_seconds": 5
+    "denylist_cache_ttl_seconds": 5,
+    "algorithm": "HS256",
+    "kid": "default",
+    "jwks_enabled": false
   },
   "token": {
     "enabled": false,
     "endpoint_path": "/auth/token",
     "refresh_endpoint_path": "/auth/refresh",
-    "rotate_refresh_on_refresh": true
+    "rotate_refresh_on_refresh": true,
+    "auth_code_enabled": false,
+    "authorize_endpoint_path": "/auth/authorize",
+    "auth_code_ttl_s": 120,
+    "require_pkce": true,
+    "allow_plain_pkce": false
   },
   "users": {
     "enabled": false,
@@ -75,7 +83,16 @@ The JSON configuration format has the following top-level structure:
     "password_parallelism": 1,
     "min_password_length": 12,
     "max_password_length": 128,
-    "session_ttl_s": 604800
+    "session_ttl_s": 604800,
+    "cookie_enabled": true,
+    "cookie_name": "zs_session",
+    "cookie_path": "/",
+    "cookie_domain": null,
+    "cookie_secure": true,
+    "cookie_same_site": "lax",
+    "csrf_enabled": true,
+    "csrf_cookie_name": "zs_csrf",
+    "csrf_header_name": "x-csrf-token"
   },
   "metrics": {
     "enabled": true,

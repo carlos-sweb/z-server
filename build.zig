@@ -161,6 +161,7 @@ pub fn build(b: *std.Build) void {
     z_server_token_mod.addImport("z_server_auth", z_server_auth_mod);
     z_server_token_mod.addImport("z_server_jwt", z_server_jwt_mod);
     z_server_token_mod.addImport("z_server_cache", z_server_cache_mod);
+    z_server_token_mod.addImport("z_server_db", z_server_db_mod);
 
     const z_server_ratelimit_mod = b.addModule("z_server_ratelimit", .{
         .root_source_file = b.path("src/ratelimit/lib.zig"),

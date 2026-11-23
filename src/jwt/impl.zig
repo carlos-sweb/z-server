@@ -3,6 +3,7 @@ const z_server_db = @import("z_server_db");
 const z_server_cache = @import("z_server_cache");
 const lib = @import("lib.zig");
 const refresh = @import("refresh.zig");
+const asymmetric = @import("asymmetric.zig");
 
 pub const JWT_DEFAULT_TTL_SECONDS: u32 = 900; // 15 minutes
 pub const JWT_CLOCK_SKEW_TOLERANCE: i64 = 30; // 30 seconds
@@ -43,6 +44,9 @@ pub const Options = struct {
     cache: ?*z_server_cache.Cache = null,
     denylist_cache_ttl_seconds: u32 = 5,
     require_https: bool = true,
+    algorithm: asymmetric.Algorithm = .HS256,
+    kid: []const u8 = "default",
+    asymmetric_seed: ?[32]u8 = null,
 };
 
 pub const JwtError = error{
@@ -111,6 +115,7 @@ pub const Authenticator = struct {
     options: Options,
     primary_key: [32]u8,
     secondary_key: ?[32]u8,
+    asym_signer: ?asymmetric.AsymmetricSigner = null,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -124,6 +129,17 @@ pub const Authenticator = struct {
         var sec: ?[32]u8 = null;
         if (options.secondary_secret) |sec_raw| {
             sec = try parseSecret(sec_raw);
+        }
+
+        var asym: ?asymmetric.AsymmetricSigner = null;
+        if (options.algorithm != .HS256) {
+            var seed: [32]u8 = undefined;
+            if (options.asymmetric_seed) |s| {
+                seed = s;
+            } else {
+                std.crypto.hash.sha2.Sha256.hash(&prim, &seed, .{});
+            }
+            asym = try asymmetric.AsymmetricSigner.fromSeed(options.algorithm, options.kid, seed);
         }
 
         // Initialize SQLite tables for jti denylist
@@ -146,7 +162,15 @@ pub const Authenticator = struct {
             .options = options,
             .primary_key = prim,
             .secondary_key = sec,
+            .asym_signer = asym,
         };
+    }
+
+    pub fn jwksJson(self: *const Authenticator, arena: std.mem.Allocator) ![]u8 {
+        if (self.asym_signer) |*s| {
+            return s.toJwksJson(arena);
+        }
+        return arena.dupe(u8, "{\"keys\":[]}");
     }
 
     pub fn deinit(self: *Authenticator) void {
@@ -188,8 +212,22 @@ pub const Authenticator = struct {
         var jti_buf: [36]u8 = undefined;
         self.generateUuidV4(&jti_buf);
 
-        // Pre-computed Base64URL for {"alg":"HS256","typ":"JWT"}
-        const header_b64 = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9";
+        const enc = std.base64.url_safe_no_pad.Encoder;
+        const header_b64 = blk: {
+            if (self.options.algorithm == .HS256) {
+                break :blk try allocator.dupe(u8, "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9");
+            }
+            const hdr_json = try std.fmt.allocPrint(
+                allocator,
+                "{{\"alg\":\"{s}\",\"typ\":\"JWT\",\"kid\":\"{s}\"}}",
+                .{ self.options.algorithm.name(), self.options.kid },
+            );
+            defer allocator.free(hdr_json);
+            const hb = try allocator.alloc(u8, enc.calcSize(hdr_json.len));
+            _ = enc.encode(hb, hdr_json);
+            break :blk hb;
+        };
+        defer allocator.free(header_b64);
 
         // Construct Payload JSON
         const payload_json = try std.fmt.allocPrint(allocator,
@@ -197,7 +235,6 @@ pub const Authenticator = struct {
         , .{ sub, &jti_buf, now, now, exp, scope });
         defer allocator.free(payload_json);
 
-        const enc = std.base64.url_safe_no_pad.Encoder;
         const payload_b64_len = enc.calcSize(payload_json.len);
         const payload_b64 = try allocator.alloc(u8, payload_b64_len);
         defer allocator.free(payload_b64);
@@ -212,19 +249,25 @@ pub const Authenticator = struct {
         signing_input[header_b64.len] = '.';
         @memcpy(signing_input[header_b64.len + 1 ..], payload_b64);
 
-        // HMAC-SHA256 signature
-        var sig_bytes: [32]u8 = undefined;
-        std.crypto.auth.hmac.sha2.HmacSha256.create(&sig_bytes, signing_input, &self.primary_key);
-
-        var sig_b64: [43]u8 = undefined;
-        _ = enc.encode(&sig_b64, &sig_bytes);
+        const sig_b64 = blk: {
+            if (self.options.algorithm == .HS256) {
+                var sig_bytes: [32]u8 = undefined;
+                std.crypto.auth.hmac.sha2.HmacSha256.create(&sig_bytes, signing_input, &self.primary_key);
+                const out = try allocator.alloc(u8, 43);
+                _ = enc.encode(out, &sig_bytes);
+                break :blk out;
+            }
+            const signer = self.asym_signer orelse return error.MissingSecret;
+            break :blk try signer.signB64(allocator, signing_input);
+        };
+        defer allocator.free(sig_b64);
 
         // Result: signing_input . "." . sig_b64
         const total_len = signing_input_len + 1 + sig_b64.len;
         const result = try allocator.alloc(u8, total_len);
         @memcpy(result[0..signing_input_len], signing_input);
         result[signing_input_len] = '.';
-        @memcpy(result[signing_input_len + 1 ..], &sig_b64);
+        @memcpy(result[signing_input_len + 1 ..], sig_b64);
 
         return result;
     }
@@ -260,24 +303,31 @@ pub const Authenticator = struct {
             .ignore_unknown_fields = true,
         }) catch return null;
 
-        // S1: Strict algorithm whitelist check
-        if (!std.mem.eql(u8, parsed_header.value.alg, "HS256")) {
-            return null; // Reject alg: none, RS256, etc.
+        // S1: Strict algorithm whitelist check (prevents alg:none and algorithm confusion)
+        if (!std.mem.eql(u8, parsed_header.value.alg, self.options.algorithm.name())) {
+            return null;
         }
 
-        // S2: Decode and verify signature with constant-time equality
-        if (sig_b64.len != 43) return null;
-        var sig_bytes: [32]u8 = undefined;
-        dec.decode(&sig_bytes, sig_b64) catch return null;
+        // S2: Verify signature
+        var sig_valid = false;
+        if (self.options.algorithm == .HS256) {
+            if (sig_b64.len != 43) return null;
+            var sig_bytes: [32]u8 = undefined;
+            dec.decode(&sig_bytes, sig_b64) catch return null;
 
-        var expected_prim: [32]u8 = undefined;
-        std.crypto.auth.hmac.sha2.HmacSha256.create(&expected_prim, signing_input, &self.primary_key);
+            var expected_prim: [32]u8 = undefined;
+            std.crypto.auth.hmac.sha2.HmacSha256.create(&expected_prim, signing_input, &self.primary_key);
 
-        var sig_valid = std.crypto.timing_safe.eql([32]u8, expected_prim, sig_bytes);
-        if (!sig_valid and self.secondary_key != null) {
-            var expected_sec: [32]u8 = undefined;
-            std.crypto.auth.hmac.sha2.HmacSha256.create(&expected_sec, signing_input, &self.secondary_key.?);
-            sig_valid = std.crypto.timing_safe.eql([32]u8, expected_sec, sig_bytes);
+            sig_valid = std.crypto.timing_safe.eql([32]u8, expected_prim, sig_bytes);
+            if (!sig_valid and self.secondary_key != null) {
+                var expected_sec: [32]u8 = undefined;
+                std.crypto.auth.hmac.sha2.HmacSha256.create(&expected_sec, signing_input, &self.secondary_key.?);
+                sig_valid = std.crypto.timing_safe.eql([32]u8, expected_sec, sig_bytes);
+            }
+        } else {
+            if (self.asym_signer) |*signer| {
+                sig_valid = signer.verifyB64(signing_input, sig_b64);
+            }
         }
 
         if (!sig_valid) {

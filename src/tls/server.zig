@@ -132,7 +132,7 @@ fn handleConnectionThread(self: *TlsServer, client_fd: c_int) void {
     _ = c.setsockopt(client_fd, c.SOL_SOCKET, c.SO_SNDTIMEO, &tv, @sizeOf(c.struct_timeval));
 
     var server_ctx: c.br_ssl_server_context = undefined;
-    var x509_ctx: c.br_x509_minimal_context = undefined;
+    var x509_ctx = std.mem.zeroes(c.br_x509_minimal_context);
     var iobuf: [context.BR_SSL_BUFSIZE_BIDI]u8 = undefined;
     self.tls_ctx.initServerConnection(&server_ctx, &iobuf, &x509_ctx);
 
@@ -196,7 +196,7 @@ fn handleConnectionThread(self: *TlsServer, client_fd: c_int) void {
         const body_len = parseContentLength(headers);
         const body_read_so_far = req_len - h_end;
 
-        if (x509_ctx.err != 0 and x509_ctx.err != c.BR_ERR_X509_OK) {
+        if (self.tls_ctx.trust_anchors != null and x509_ctx.err != 0 and x509_ctx.err != c.BR_ERR_X509_OK) {
             std.log.warn("Rejecting client cert with x509 error: {d}", .{x509_ctx.err});
             const resp = "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 42\r\n\r\n{\"error\":\"invalid_client_certificate\"}\r\n";
             _ = c.br_sslio_write_all(&ioc, resp.ptr, resp.len);

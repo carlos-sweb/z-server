@@ -1,0 +1,12 @@
+.{
+    .name = .hello_users,
+    .version = "0.1.0",
+    .fingerprint = 0xd9ca1a3b51b33cff,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .z_server = .{
+            .path = "../..",
+        },
+    },
+    .paths = .{""},
+}
