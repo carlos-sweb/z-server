@@ -3,7 +3,7 @@ const z_server = @import("z_server");
 const z_config = @import("z_server_config");
 
 const App = struct {
-    config: z_config.Config,
+    config: *z_config.Config,
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -23,7 +23,7 @@ pub fn main(init: std.process.Init) !void {
     try cfg.validate();
 
     var app = App{
-        .config = cfg,
+        .config = &cfg,
     };
 
     var server = try z_server.ServerT(*App).init(init.gpa, init.io, .{

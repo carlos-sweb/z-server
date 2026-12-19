@@ -1,10 +1,11 @@
 const std = @import("std");
+const zsqlite = @import("zsqlite");
+const lib = @import("lib.zig");
 const sqlite = @import("sqlite.zig");
 const schema = @import("schema.zig");
-const c = @import("c");
 
 /// Connection pool size is `Z_SERVER_SQLITE_POOL`, or the handler thread count.
-/// One sqlite3* is never used by two threads at once.
+/// One `zsqlite.Database` handle is never used by two threads at once.
 ///
 /// acquire waits up to 5s (`std.Io.Condition.waitTimeout`; there is no
 /// waitUncancelableTimeout in 0.17.0) for a free connection.
@@ -58,8 +59,8 @@ pub const Pool = struct {
     allocator: std.mem.Allocator,
     mutex: std.Io.Mutex,
     cond: std.Io.Condition,
-    all: []*c.sqlite3,
-    free: []*c.sqlite3,
+    all: []zsqlite.Database,
+    free: []zsqlite.Database,
     free_len: usize,
     closing: bool,
     synchronous_snapshot: u8,
@@ -71,10 +72,7 @@ pub const Pool = struct {
         io: std.Io,
         options: Options,
     ) !Pool {
-        if (c.sqlite3_threadsafe() == 0) {
-            @panic("sqlite built without threadsafe");
-        }
-        _ = c.sqlite3_config(c.SQLITE_CONFIG_SERIALIZED);
+        lib.initLibrary();
 
         if (std.fs.path.dirname(options.path)) |dir| {
             if (!std.mem.eql(u8, dir, ".")) {
@@ -86,25 +84,29 @@ pub const Pool = struct {
         defer allocator.free(path_z);
 
         const pool_sz = options.pool_size;
-        const all = try allocator.alloc(*c.sqlite3, pool_sz);
+        const all = try allocator.alloc(zsqlite.Database, pool_sz);
         errdefer allocator.free(all);
-        const free = try allocator.alloc(*c.sqlite3, pool_sz);
+        const free = try allocator.alloc(zsqlite.Database, pool_sz);
         errdefer allocator.free(free);
 
         var opened: usize = 0;
         errdefer {
-            for (all[0..opened]) |db| (sqlite.Conn{ .db = db }).close();
+            for (all[0..opened]) |*db| db.close();
         }
 
         for (0..pool_sz) |i| {
-            const conn = try sqlite.Conn.open(path_z);
-            try conn.exec("PRAGMA journal_mode=WAL;");
-            var busy_buf: [64]u8 = undefined;
-            const pragma_busy_slice = try std.fmt.bufPrint(&busy_buf, "PRAGMA busy_timeout={d};", .{options.busy_timeout_ms});
-            busy_buf[pragma_busy_slice.len] = 0;
-            const pragma_busy: [:0]const u8 = busy_buf[0..pragma_busy_slice.len :0];
-            try conn.exec(pragma_busy);
-            try conn.exec("PRAGMA foreign_keys=ON;");
+            var db = try zsqlite.Database.open(path_z, .{
+                .mode = .read_write_create,
+                .uri = false,
+                .threading = .full_mutex,
+                .extended_result_codes = true,
+                .busy_timeout_ms = options.busy_timeout_ms,
+                .foreign_keys = true,
+                .wal_mode = true,
+            });
+            errdefer db.close();
+
+            const conn = sqlite.Conn{ .db = db };
             if (options.synchronous) |synch| {
                 try conn.exec(synch.toPragma());
             } else {
@@ -112,8 +114,8 @@ pub const Pool = struct {
             }
             try schema.migrate(conn);
 
-            all[i] = conn.db;
-            free[i] = conn.db;
+            all[i] = db;
+            free[i] = db;
             opened += 1;
         }
 
@@ -156,7 +158,7 @@ pub const Pool = struct {
         self.cond.broadcast(self.io);
         self.mutex.unlock(self.io);
 
-        for (self.all) |db| (sqlite.Conn{ .db = db }).close();
+        for (self.all) |*db| db.close();
         self.allocator.free(self.all);
         self.allocator.free(self.free);
         self.* = undefined;

@@ -2,7 +2,7 @@ const std = @import("std");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
-    const optimize = b.option(std.builtin.OptimizeMode, "optimize", "Prioritize performance, safety, or binary size") orelse .fast;
+    const optimize = b.option(std.builtin.Optimize, "optimize", "Prioritize performance, safety, or binary size") orelse .fast;
 
     const z_server_dep = b.dependency("z_server", .{
         .target = target,
@@ -13,7 +13,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
-        .strip = b.option(bool, "strip", "Strip debug symbols") orelse false,
+        .strip = b.option(bool, "strip", "Strip debug symbols") orelse true,
     });
     exe_mod.addImport("z_server", z_server_dep.module("z_server"));
     exe_mod.addImport("z_server_db", z_server_dep.module("z_server_db"));
@@ -27,21 +27,7 @@ pub fn build(b: *std.Build) void {
         .root_module = exe_mod,
     });
 
-    const install_exe = b.addInstallArtifact(exe, .{});
-
-    const strip_cmd = b.addSystemCommand(&.{
-        "strip",
-        "-s",
-        "-K",
-        "hello_jwt_HmacSha256",
-        "-K",
-        "sqlite3_open",
-        "-K",
-        "sqlite3_open_v2",
-        "zig-out/bin/hello-jwt",
-    });
-    strip_cmd.step.dependOn(&install_exe.step);
-    b.getInstallStep().dependOn(&strip_cmd.step);
+    b.installArtifact(exe);
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());

@@ -81,10 +81,8 @@ pub fn main(init: std.process.Init) !void {
     var cache = try z_cache.Cache.init(gpa, cfg.cache.nshards);
     defer cache.deinit();
 
-    const pepper_val = cfg.auth.pepper orelse blk: {
-        if (std.c.getenv("Z_SERVER_AUTH_PEPPER")) |ptr| {
-            break :blk std.mem.span(ptr);
-        }
+    const pepper_val = cfg.auth.pepper orelse
+        init.environ_map.get("Z_SERVER_AUTH_PEPPER") orelse {
         std.log.err("missing Z_SERVER_AUTH_PEPPER environment variable", .{});
         return error.MissingPepper;
     };

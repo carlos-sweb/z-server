@@ -4,8 +4,8 @@ const z_db = @import("z_server_db");
 const z_users = @import("z_server_users");
 
 const App = struct {
-    db: z_db.Pool,
-    users: z_users.Users,
+    db: *z_db.Pool,
+    users: *z_users.Users,
 };
 
 const DEFAULT_PEPPER = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -46,8 +46,8 @@ pub fn main(init: std.process.Init) !void {
     }
 
     var app = App{
-        .db = db,
-        .users = users,
+        .db = &db,
+        .users = &users,
     };
 
     var server = try z_server.ServerT(*App).init(init.gpa, init.io, .{

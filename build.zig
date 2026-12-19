@@ -25,15 +25,6 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
 
-    const c_db_bindings: Translator = .init(translate_c_dep, .{
-        .name = "c",
-        .c_source_file = b.path("src/db/c.h"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    c_db_bindings.addIncludePath(b.path("vendor/sqlite"));
-
     const c_cache_bindings: Translator = .init(translate_c_dep, .{
         .name = "c",
         .c_source_file = b.path("src/cache/c.h"),
@@ -71,26 +62,22 @@ pub fn build(b: *std.Build) void {
     });
     z_server_mod.addImport("httpz", httpz_mod);
 
+    const zsqlite_dep = b.dependency("libzsqlite", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const zsqlite_mod = zsqlite_dep.module("zsqlite");
+
     const z_server_db_mod = b.addModule("z_server_db", .{
         .root_source_file = b.path("src/db/lib.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
     });
-    z_server_db_mod.addImport("c", c_db_bindings.mod);
-    z_server_db_mod.addIncludePath(b.path("vendor/sqlite"));
-    z_server_db_mod.addCSourceFile(.{
-        .file = b.path("vendor/sqlite/sqlite3.c"),
-        .flags = &.{
-            "-DSQLITE_THREADSAFE=1",
-            "-DSQLITE_OPEN_URI=1",
-            "-DSQLITE_DEFAULT_MEMSTATUS=0",
-            "-DSQLITE_OMIT_LOAD_EXTENSION=1",
-            "-DSQLITE_DQS=0",
-            "-std=c11",
-        },
-        .language = .c,
-    });
+    z_server_db_mod.addImport("zsqlite", zsqlite_mod);
+    if (target.result.os.tag == .linux and target.result.abi.isGnu()) {
+        z_server_db_mod.linkSystemLibrary("m", .{});
+    }
 
     const z_server_cache_mod = b.addModule("z_server_cache", .{
         .root_source_file = b.path("src/cache/lib.zig"),
@@ -269,7 +256,6 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .imports = &.{
-            .{ .name = "c", .module = c_db_bindings.mod },
             .{ .name = "app", .module = exe_mod },
             .{ .name = "z_server_db", .module = z_server_db_mod },
         },

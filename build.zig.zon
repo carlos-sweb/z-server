@@ -16,6 +16,10 @@
             .url = "git+https://github.com/carlos-sweb/z-args#ad8ff79413de8eef02bc060f8a29ed3a84becd0a",
             .hash = "zargs-0.1.0-PvR7OLAkAQAl6DabyEwAdil8uPoqiDaMAq8arTsG0OBt",
         },
+        .libzsqlite = .{
+            .url = "git+https://github.com/carlos-sweb/libzsqlite?ref=v0.1.0#1941bb61ac208f015556bed4b53f434d4a325842",
+            .hash = "libzsqlite-0.1.0-ssNxWt4DpADToSVn8-W2irTqhvZJn1yDW02le23gmJid",
+        },
     },
     .paths = .{
         "build.zig",

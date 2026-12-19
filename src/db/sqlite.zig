@@ -1,9 +1,15 @@
-//! sqlite3_column_text pointer is valid only until next step/reset/finalize.
-//! Caller must copy before that.
+//! Thin server adapter over `libzsqlite` preserving `z_server_db` metrics
+//! (`query_ns`, `query_count`, `busy_count`) and the `Conn` / `Stmt` API.
+//!
+//! `columnText` / `columnBlob` slices are borrowed from SQLite and valid only
+//! until the next `step` / `reset` / `finalize`. Copy before that when needed.
 
 const std = @import("std");
-const c = @import("c");
+const zsqlite = @import("zsqlite");
+const raw = zsqlite.raw;
 const lib = @import("lib.zig");
+
+const SQLITE_BUSY_TIMEOUT: c_int = raw.SQLITE_BUSY | (5 << 8);
 
 fn getMonotonicNs() u64 {
     var ts: std.posix.timespec = undefined;
@@ -39,27 +45,25 @@ pub const Error = error{
 pub const Step = enum { row, done };
 
 pub const Conn = struct {
-    db: *c.sqlite3,
+    db: zsqlite.Database,
 
     pub fn open(path: [:0]const u8) Error!Conn {
-        var db: ?*c.sqlite3 = null;
-        const flags = c.SQLITE_OPEN_READWRITE | c.SQLITE_OPEN_CREATE | c.SQLITE_OPEN_FULLMUTEX;
-        const rc = c.sqlite3_open_v2(path.ptr, &db, flags, null);
-        if (rc != c.SQLITE_OK) {
-            if (db) |handle| {
-                const err = mapExtended(handle);
-                _ = c.sqlite3_close_v2(handle);
-                return err;
-            }
-            return error.CantOpen;
-        }
-        const handle = db.?;
-        _ = c.sqlite3_extended_result_codes(handle, 1);
-        return .{ .db = handle };
+        const db = zsqlite.Database.open(path, .{
+            .mode = .read_write_create,
+            .uri = false,
+            .threading = .full_mutex,
+            .extended_result_codes = true,
+        }) catch |err| return mapZsqliteError(err);
+        return .{ .db = db };
     }
 
     pub fn close(self: Conn) void {
-        _ = c.sqlite3_close_v2(self.db);
+        var db = self.db;
+        db.close();
+    }
+
+    pub fn rawHandle(self: Conn) *raw.sqlite3 {
+        return self.db.handle;
     }
 
     pub fn exec(self: Conn, sql: [:0]const u8) Error!void {
@@ -74,26 +78,25 @@ pub const Conn = struct {
     }
 
     pub fn prepare(self: Conn, sql: [:0]const u8) Error!Stmt {
-        var stmt: ?*c.sqlite3_stmt = null;
-        const rc = c.sqlite3_prepare_v2(self.db, sql.ptr, -1, &stmt, null);
-        if (rc != c.SQLITE_OK or stmt == null) return mapExtended(self.db);
+        var db = self.db;
+        const stmt = db.prepare(sql) catch return mapDbError(&db);
         return .{
-            .stmt = stmt.?,
-            .db = self.db,
+            .stmt = stmt,
+            .db = db,
             .query_type = detectQueryType(sql),
         };
     }
 
     pub fn lastInsertRowid(self: Conn) i64 {
-        return c.sqlite3_last_insert_rowid(self.db);
+        return self.db.lastInsertRowId();
     }
 
     pub fn changes(self: Conn) i32 {
-        return c.sqlite3_changes(self.db);
+        return @intCast(self.db.changes());
     }
 
     pub fn errmsg(self: Conn) []const u8 {
-        return std.mem.span(c.sqlite3_errmsg(self.db));
+        return self.db.lastError().message;
     }
 
     /// Connection-local `PRAGMA synchronous` (0=OFF, 1=NORMAL, 2=FULL, 3=EXTRA).
@@ -108,34 +111,38 @@ pub const Conn = struct {
 };
 
 pub const Stmt = struct {
-    stmt: *c.sqlite3_stmt,
-    db: *c.sqlite3,
+    stmt: zsqlite.Statement,
+    db: zsqlite.Database,
     query_type: ?usize = null,
 
     pub fn bindInt64(self: Stmt, index: i32, value: i64) Error!void {
-        const rc = c.sqlite3_bind_int64(self.stmt, index, value);
-        if (rc != c.SQLITE_OK) return mapExtended(self.db);
+        if (index <= 0) return error.Misuse;
+        var stmt = self.stmt;
+        stmt.bindIndex(@intCast(index), value) catch return mapDbError(&self.db);
     }
 
     pub fn bindText(self: Stmt, index: i32, value: []const u8) Error!void {
-        const rc = c.sqlite3_bind_text(
-            self.stmt,
-            index,
-            value.ptr,
-            @intCast(value.len),
-            c.SQLITE_TRANSIENT,
-        );
-        if (rc != c.SQLITE_OK) return mapExtended(self.db);
+        if (index <= 0) return error.Misuse;
+        var stmt = self.stmt;
+        stmt.bindIndex(@intCast(index), value) catch return mapDbError(&self.db);
+    }
+
+    pub fn bindBlob(self: Stmt, index: i32, value: []const u8) Error!void {
+        if (index <= 0) return error.Misuse;
+        var stmt = self.stmt;
+        stmt.bindIndex(@intCast(index), zsqlite.BlobSlice.init(value)) catch return mapDbError(&self.db);
     }
 
     pub fn bindNull(self: Stmt, index: i32) Error!void {
-        const rc = c.sqlite3_bind_null(self.stmt, index);
-        if (rc != c.SQLITE_OK) return mapExtended(self.db);
+        if (index <= 0) return error.Misuse;
+        var stmt = self.stmt;
+        stmt.bindIndex(@intCast(index), null) catch return mapDbError(&self.db);
     }
 
     pub fn step(self: Stmt) Error!Step {
         const start_ns = getMonotonicNs();
-        const rc = c.sqlite3_step(self.stmt);
+        var stmt = self.stmt;
+        const result = stmt.step();
         const end_ns = getMonotonicNs();
         const dur = if (end_ns > start_ns) end_ns - start_ns else 0;
         if (self.query_type) |qt| {
@@ -150,32 +157,33 @@ pub const Stmt = struct {
                 _ = lib.metrics.query_count[qt].fetchAdd(1, .monotonic);
             }
         }
-        if (rc == c.SQLITE_ROW) return .row;
-        if (rc == c.SQLITE_DONE) return .done;
-        return mapExtended(self.db);
+        const step_res = result catch return mapDbError(&self.db);
+        return switch (step_res) {
+            .row => .row,
+            .done => .done,
+        };
     }
 
     pub fn columnInt64(self: Stmt, index: i32) i64 {
-        return c.sqlite3_column_int64(self.stmt, index);
+        var stmt = self.stmt;
+        return stmt.row().int(@intCast(index));
     }
 
-    /// Pointer is valid only until the next step/reset/finalize.
+    /// Slice is valid only until the next step/reset/finalize.
     pub fn columnText(self: Stmt, index: i32) []const u8 {
-        const ptr = c.sqlite3_column_text(self.stmt, index) orelse return &.{};
-        const n: usize = @intCast(c.sqlite3_column_bytes(self.stmt, index));
-        return ptr[0..n];
+        var stmt = self.stmt;
+        return stmt.row().text(@intCast(index)) orelse &.{};
     }
 
-    /// Pointer is valid only until the next step/reset/finalize.
+    /// Slice is valid only until the next step/reset/finalize.
     pub fn columnBlob(self: Stmt, index: i32) []const u8 {
-        const n: usize = @intCast(c.sqlite3_column_bytes(self.stmt, index));
-        if (n == 0) return &.{};
-        const ptr = c.sqlite3_column_blob(self.stmt, index) orelse return &.{};
-        return @as([*]const u8, @ptrCast(ptr))[0..n];
+        var stmt = self.stmt;
+        return stmt.row().blob(@intCast(index)) orelse &.{};
     }
 
     pub fn columnBytes(self: Stmt, index: i32) usize {
-        return @intCast(c.sqlite3_column_bytes(self.stmt, index));
+        const n = raw.sqlite3_column_bytes(self.stmt.handle, index);
+        return if (n > 0) @intCast(n) else 0;
     }
 
     pub fn copyText(self: Stmt, index: i32, allocator: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
@@ -183,11 +191,13 @@ pub const Stmt = struct {
     }
 
     pub fn reset(self: Stmt) void {
-        _ = c.sqlite3_reset(self.stmt);
+        var stmt = self.stmt;
+        stmt.reset();
     }
 
     pub fn finalize(self: Stmt) void {
-        _ = c.sqlite3_finalize(self.stmt);
+        var stmt = self.stmt;
+        stmt.deinit();
     }
 };
 
@@ -204,26 +214,43 @@ fn noteBusy() void {
 }
 
 pub fn mapCode(code: c_int) Error {
-    if (code == c.SQLITE_BUSY_TIMEOUT) {
+    if (code == SQLITE_BUSY_TIMEOUT) {
         noteBusy();
         return error.BusyTimeout;
     }
     return switch (code & 0xff) {
-        c.SQLITE_BUSY => blk: {
+        raw.SQLITE_BUSY => blk: {
             noteBusy();
             break :blk error.Busy;
         },
-        c.SQLITE_CONSTRAINT => error.Constraint,
-        c.SQLITE_IOERR => error.IoErr,
-        c.SQLITE_CORRUPT => error.Corrupt,
-        c.SQLITE_CANTOPEN => error.CantOpen,
-        c.SQLITE_MISUSE => error.Misuse,
-        c.SQLITE_NOMEM => error.NoMem,
-        c.SQLITE_NOTFOUND => error.NotFound,
+        raw.SQLITE_CONSTRAINT => error.Constraint,
+        raw.SQLITE_IOERR => error.IoErr,
+        raw.SQLITE_CORRUPT => error.Corrupt,
+        raw.SQLITE_CANTOPEN => error.CantOpen,
+        raw.SQLITE_MISUSE => error.Misuse,
+        raw.SQLITE_NOMEM => error.NoMem,
+        raw.SQLITE_NOTFOUND => error.NotFound,
         else => error.Other,
     };
 }
 
-fn mapExtended(db: *c.sqlite3) Error {
-    return mapCode(c.sqlite3_extended_errcode(db));
+fn mapDbError(db: *const zsqlite.Database) Error {
+    return mapCode(db.lastError().extended_code);
+}
+
+fn mapZsqliteError(err: zsqlite.Error) Error {
+    return switch (err) {
+        error.Busy => blk: {
+            noteBusy();
+            break :blk error.Busy;
+        },
+        error.Constraint => error.Constraint,
+        error.IoError => error.IoErr,
+        error.Corrupt => error.Corrupt,
+        error.CantOpen => error.CantOpen,
+        error.Misuse => error.Misuse,
+        error.OutOfMemory => error.NoMem,
+        error.NotFound => error.NotFound,
+        else => error.Other,
+    };
 }

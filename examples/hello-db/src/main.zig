@@ -3,7 +3,7 @@ const z_server = @import("z_server");
 const z_db = @import("z_server_db");
 
 const App = struct {
-    db: z_db.Pool,
+    db: *z_db.Pool,
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -13,7 +13,7 @@ pub fn main(init: std.process.Init) !void {
     });
     defer db.deinit();
 
-    var app = App{ .db = db };
+    var app = App{ .db = &db };
 
     var server = try z_server.ServerT(*App).init(init.gpa, init.io, .{
         .bind = "127.0.0.1:9000",

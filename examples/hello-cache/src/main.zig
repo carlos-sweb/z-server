@@ -3,7 +3,7 @@ const z_server = @import("z_server");
 const z_cache = @import("z_server_cache");
 
 const App = struct {
-    cache: z_cache.Cache,
+    cache: *z_cache.Cache,
     allocator: std.mem.Allocator,
 };
 
@@ -12,7 +12,7 @@ pub fn main(init: std.process.Init) !void {
     defer cache.deinit();
 
     var app = App{
-        .cache = cache,
+        .cache = &cache,
         .allocator = init.gpa,
     };
 

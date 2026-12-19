@@ -1,9 +1,10 @@
 const std = @import("std");
 
+pub const zsqlite = @import("zsqlite");
+pub const c = zsqlite.raw;
 pub const pool = @import("pool.zig");
 pub const sqlite = @import("sqlite.zig");
 pub const schema = @import("schema.zig");
-pub const c = @import("c");
 
 pub const Pool = pool.Pool;
 pub const ConnLease = pool.ConnLease;
@@ -37,10 +38,10 @@ pub var metrics: Metrics = .{};
 var initialized = std.atomic.Value(bool).init(false);
 
 fn initLibraryInternal() void {
-    if (c.sqlite3_threadsafe() == 0) {
+    if (!zsqlite.isThreadSafe()) {
         @panic("sqlite built without threadsafe");
     }
-    _ = c.sqlite3_config(c.SQLITE_CONFIG_SERIALIZED);
+    _ = zsqlite.raw.sqlite3_config(zsqlite.raw.SQLITE_CONFIG_SERIALIZED);
 }
 
 /// Initializes sqlite3_config(SQLITE_CONFIG_SERIALIZED). Idempotent and thread-safe.
@@ -50,5 +51,5 @@ pub fn initLibrary() void {
 }
 
 pub fn libversion() []const u8 {
-    return std.mem.span(c.sqlite3_libversion());
+    return zsqlite.libVersion();
 }

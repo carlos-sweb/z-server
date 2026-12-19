@@ -7,8 +7,8 @@ const z_config = @import("z_server_config");
 const z_auth = @import("z_server_auth");
 
 const App = struct {
-    db: z_db.Pool,
-    cache: z_cache.Cache,
+    db: *z_db.Pool,
+    cache: *z_cache.Cache,
     auth: ?*z_auth.Authenticator = null,
     cfg: *z_config.Config,
     allocator: std.mem.Allocator,
@@ -41,12 +41,9 @@ pub fn main(init: std.process.Init) !void {
     var demo_key_plaintext: [58]u8 = undefined;
     var has_demo_key = false;
     if (cfg.auth.enabled) {
-        const pepper_val = cfg.auth.pepper orelse blk: {
-            if (std.c.getenv("Z_SERVER_AUTH_PEPPER")) |ptr| {
-                break :blk std.mem.span(ptr);
-            }
-            break :blk "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        };
+        const pepper_val = cfg.auth.pepper orelse
+            init.environ_map.get("Z_SERVER_AUTH_PEPPER") orelse
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         auth_inst = try z_auth.Authenticator.init(init.gpa, init.io, &pool, .{
             .pepper = pepper_val,
             .cache = &cache,
@@ -63,8 +60,8 @@ pub fn main(init: std.process.Init) !void {
     defer if (auth_inst) |*a| a.deinit();
 
     var app = App{
-        .db = pool,
-        .cache = cache,
+        .db = &pool,
+        .cache = &cache,
         .auth = if (auth_inst) |*a| a else null,
         .cfg = &cfg,
         .allocator = init.gpa,

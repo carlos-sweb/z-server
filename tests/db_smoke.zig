@@ -1,5 +1,5 @@
 const std = @import("std");
-const c = @import("c");
+const z_server_db = @import("z_server_db");
 const app = @import("app");
 
 const sqlite = app.sqlite;
@@ -8,7 +8,7 @@ const pool_mod = app.pool;
 test "pool snapshotSynchronous default is FULL" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
-    _ = c.sqlite3_config(c.SQLITE_CONFIG_SERIALIZED);
+    z_server_db.initLibrary();
 
     const path = try uniqueDbPath(allocator);
     defer cleanupDb(allocator, path);
@@ -23,7 +23,7 @@ test "pool snapshotSynchronous default is FULL" {
 test "pool insert select delete" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
-    _ = c.sqlite3_config(c.SQLITE_CONFIG_SERIALIZED);
+    z_server_db.initLibrary();
 
     const path = try uniqueDbPath(allocator);
     defer cleanupDb(allocator, path);
@@ -61,7 +61,7 @@ test "pool insert select delete" {
 test "two threads acquire distinct sqlite3 pointers" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
-    _ = c.sqlite3_config(c.SQLITE_CONFIG_SERIALIZED);
+    z_server_db.initLibrary();
 
     const path = try uniqueDbPath(allocator);
     defer cleanupDb(allocator, path);
@@ -80,7 +80,7 @@ test "two threads acquire distinct sqlite3 pointers" {
 
         fn run(self: *@This()) void {
             var lease = self.pool.acquire() catch return;
-            self.out.store(@intFromPtr(lease.conn.db), .seq_cst);
+            self.out.store(@intFromPtr(lease.conn.rawHandle()), .seq_cst);
             while (!self.go.load(.seq_cst)) {
                 std.Thread.yield() catch {};
             }
